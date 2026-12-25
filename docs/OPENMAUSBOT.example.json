@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "bottlecrm": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "/absolute/path/to/bottlecrm-mcp",
+        "python",
+        "server.py"
+      ],
+      "env": {
+        "BOTTLECRM_URL": "https://your-crm.example.com",
+        "BOTTLECRM_TOKEN": "bcrm_pat_replace_me"
+      }
+    }
+  }
+}
