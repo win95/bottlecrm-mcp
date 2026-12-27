@@ -55,23 +55,40 @@ def _clean(params: dict[str, Any] | None) -> dict[str, Any]:
 def _get(path: str, params: dict[str, Any] | None = None) -> Any:
     with _client() as client:
         r = client.get(path, params=_clean(params))
-        r.raise_for_status()
+        _check(r)
         return r.json()
 
 
 def _patch(path: str, body: dict[str, Any]) -> Any:
     with _client() as client:
         r = client.patch(path, json=body)
-        r.raise_for_status()
+        _check(r)
         return r.json()
 
 
 def _post(path: str, body: dict[str, Any]) -> Any:
     with _client() as client:
         r = client.post(path, json=body)
-        r.raise_for_status()
+        _check(r)
         return r.json()
 
+
+
+def _check(r: httpx.Response) -> None:
+    """Raise with the CRM's own error body so the caller can fix the request."""
+    if r.is_error:
+        raise RuntimeError(f"BottleCRM HTTP {r.status_code} for {r.request.method} {r.request.url.path}: {r.text[:800]}")
+
+
+def _extra(extra_json: Any) -> dict[str, Any]:
+    """Accept extra_json as a JSON string or as an already-parsed object."""
+    import json
+
+    if isinstance(extra_json, str):
+        extra_json = json.loads(extra_json)
+    if not isinstance(extra_json, dict):
+        raise ValueError("extra_json must be a JSON object")
+    return extra_json
 
 def _cap(limit: int) -> int:
     return max(1, min(int(limit), MAX_LIMIT))
@@ -158,10 +175,14 @@ def crm_create_task(
     title: str,
     description: str = "",
     status: str | None = None,
+    priority: str | None = None,
     due_date: str | None = None,
-    extra_json: str | None = None,
+    extra_json: str | dict[str, Any] | None = None,
 ) -> Any:
     """Create a task. Use title prefix [MKT] or [COACH] when useful.
+
+    status: New | In Progress | Completed (default New).
+    priority: Low | Medium | High (default Medium).
 
     due_date: ISO date if your CRM accepts it on this field name.
     extra_json: optional JSON object merged into the body (assignee, links, etc.).
@@ -169,16 +190,17 @@ def crm_create_task(
     """
     import json
 
-    body: dict[str, Any] = {"title": title, "description": description}
-    if status:
-        body["status"] = status
+    # BottleCRM requires status and priority on create; default them when omitted.
+    body: dict[str, Any] = {
+        "title": title,
+        "description": description,
+        "status": status or "New",
+        "priority": priority or "Medium",
+    }
     if due_date:
         body["due_date"] = due_date
     if extra_json:
-        extra = json.loads(extra_json)
-        if not isinstance(extra, dict):
-            raise ValueError("extra_json must be a JSON object")
-        body.update(extra)
+        body.update(_extra(extra_json))
     return _post("/api/tasks/", body)
 
 
@@ -188,7 +210,7 @@ def crm_update_task(
     status: str | None = None,
     description: str | None = None,
     title: str | None = None,
-    extra_json: str | None = None,
+    extra_json: str | dict[str, Any] | None = None,
 ) -> Any:
     """PATCH a task (status, description, title, or extra fields via extra_json)."""
     import json
@@ -201,10 +223,7 @@ def crm_update_task(
     if title is not None:
         body["title"] = title
     if extra_json:
-        extra = json.loads(extra_json)
-        if not isinstance(extra, dict):
-            raise ValueError("extra_json must be a JSON object")
-        body.update(extra)
+        body.update(_extra(extra_json))
     if not body:
         raise ValueError("Provide at least one field to update")
     return _patch(f"/api/tasks/{task_id}/", body)
