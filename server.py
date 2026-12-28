@@ -718,6 +718,41 @@ def crm_list_interactions(lead_id: str, limit: int = 20) -> Any:
     return _get("/api/interactions/", {"lead": lead_id, "limit": _cap(limit)})
 
 
+_HISTORY_OBJECTS = ("lead", "contact", "account", "deal", "ticket", "task")
+
+
+@mcp.tool()
+def crm_get_history(
+    object: str, record_id: str, field: str | None = None, offset: int = 0
+) -> Any:
+    """Read who changed which field of one record, newest first, 20 entries a page.
+
+    object: lead | contact | account | deal (opportunity) | ticket | task.
+    field: only changes of this field, by its name, e.g. "status".
+    offset: "next_offset" of the page before; null there means no more.
+    via: person | bulk | import | api | automation | system. Every bot and the
+    event bridge share one CRM account, so "api" cannot tell which bot it was.
+    Creating a record is not an entry, and changes before the CRM upgrade of
+    2026-12-28 were not kept: an empty history does not prove nothing changed.
+    """
+    if object not in _HISTORY_OBJECTS:
+        raise ValueError("object must be one of: " + ", ".join(_HISTORY_OBJECTS))
+    data = _get(
+        f"/api/activities/history/{object}/{record_id}/",
+        {"field": field, "offset": offset},
+    )
+    history = []
+    for row in data["results"]:
+        entry = {"at": row["created_at"], "actor": row["actor"], "via": row["source"]}
+        if row["source_name"]:
+            entry["rule"] = row["source_name"]
+        entry["changes"] = [
+            {k: c[k] for k in ("field", "old", "new")} for c in row["changes"]
+        ]
+        history.append(entry)
+    return {"history": history, "next_offset": data["next"]}
+
+
 @mcp.tool()
 def crm_log_outreach(
     ticket_id: str,
