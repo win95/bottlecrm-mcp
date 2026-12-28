@@ -183,7 +183,7 @@ def _prefix_assignee(title: str) -> str | None:
 
 def _find_created_task(title: str) -> dict[str, Any] | None:
     try:
-        data = _get("/api/tasks/", {"limit": 50})
+        data = _get("/api/tasks/", {"title": title, "limit": 1000, "slim": True})
     except Exception:
         return None
     tasks = data.get("tasks") if isinstance(data, dict) else None
@@ -250,6 +250,178 @@ def _lead_sources() -> list[dict[str, Any]]:
 
 def _cap(limit: int) -> int:
     return max(1, min(int(limit), MAX_LIMIT))
+
+
+_TASK_STATUS = {v.casefold(): v for v in ("New", "In Progress", "Completed")}
+
+
+def _task_statuses(value: str | None) -> list[str]:
+    """Status filter values. BottleCRM ignores an unknown status and returns
+    every task, so reject it here instead."""
+    v = _norm(value)
+    if not v:
+        return []
+    if v == "open":
+        return ["New", "In Progress"]
+    if v not in _TASK_STATUS:
+        raise ValueError("status must be one of: open, New, In Progress, Completed")
+    return [_TASK_STATUS[v]]
+
+
+def _refuse_won_stage(body: dict[str, Any]) -> None:
+    """Closing a deal as won is the human approver's decision, not a tool's.
+
+    Reads the stage kind from the CRM because an org can rename or add won stages.
+    """
+    stage = body.get("stage")
+    if not stage:
+        return
+    won = {"CLOSED_WON"}
+    if _stage_code(stage) not in won:
+        for pipeline in _get("/api/opportunities/pipelines/")["pipelines"]:
+            won.update(s["code"] for s in pipeline["stages"] if s["kind"] == "won")
+    if stage in won or _stage_code(stage) in won:
+        raise ValueError(
+            "Refused: closing a deal as won needs Duc Tran, who does it in the CRM. "
+            "Nothing was written. Use crm_request_approval (kind=deal) instead."
+        )
+
+
+def _refuse_completed_project(body: dict[str, Any]) -> None:
+    """Final handover (nghiem thu) is the human approver's decision."""
+    if _norm(body.get("status")) == "completed":
+        raise ValueError(
+            "Refused: completing a project needs Duc Tran, who does it in the CRM. "
+            "Nothing was written. Use crm_request_approval (kind=handover) instead."
+        )
+
+
+_APPROVAL_TICKET = "[DUYỆT]"
+_APPROVAL_RULE = os.environ.get("BOTTLECRM_APPROVAL_RULE", "Duyệt của Duc Tran")
+_APPROVAL_KINDS = {
+    "send": "Gửi khách",
+    "support_reply": "Trả lời ticket hỗ trợ",
+    "deal": "Mở / chốt deal",
+    "goal": "Goals",
+    "kb": "Xuất bản Knowledge base",
+    "strategy": "Đổi chiến lược",
+    "handover": "Nghiệm thu bàn giao",
+    "other": "Khác",
+}
+# Where a message goes -> how BottleCRM's timeline files it.
+_CHANNELS = {
+    "email": "email", "whatsapp": "whatsapp", "sms": "sms", "call": "call",
+    "zalo": "sms", "linkedin": "sms",
+}
+_CONTENT_START, _CONTENT_END = "--- NỘI DUNG ---", "--- HẾT ---"
+
+
+def _is_approval_ticket(name: Any) -> bool:
+    return _norm(name).startswith(_norm(_APPROVAL_TICKET))
+
+
+def _approval_document(fields: dict[str, Any], content: str) -> str:
+    """The text the approver reads. It is stored on the approval request too, so
+    what was approved stays on record whatever happens to the ticket."""
+    head = [f"{k}: {' '.join(str(v).split())}" for k, v in fields.items() if v]
+    return "\n".join([*head, _CONTENT_START, content.strip(), _CONTENT_END])
+
+
+def _read_document(text: str) -> dict[str, str]:
+    """The header fields and content of an approval document; {} if not one."""
+    head, found, rest = (text or "").partition(_CONTENT_START)
+    if not found:
+        return {}
+    out = dict(line.split(": ", 1) for line in head.splitlines() if ": " in line)
+    out["content"] = rest.rpartition(_CONTENT_END)[0].strip()
+    return out
+
+
+def _approval_rule() -> dict[str, Any]:
+    """The rule an admin set up for the bots' requests, with its team."""
+    for rule in _get("/api/cases/approval-rules/")["rules"]:
+        if rule["is_active"] and _norm(rule["name"]) == _norm(_APPROVAL_RULE) and rule["match_team"]:
+            return rule
+    raise RuntimeError(
+        f"No active approval rule named {_APPROVAL_RULE!r} with a team. An admin "
+        "sets it up in Settings > Ticket approvals. Nothing was written."
+    )
+
+
+def _approval_view(row: dict[str, Any], description: str | None = None) -> dict[str, Any]:
+    """One approval request as the bots need it.
+
+    The CRM records who decided and refuses the requester, so its state is the
+    evidence. It lets a gated ticket close only once approved; a person closes
+    it after sending, which is what "sent" means here.
+    """
+    case = row["case_summary"]
+    decision = row["state"]
+    if decision == "approved" and case["status"] == "Closed":
+        decision = "sent"
+    doc = _read_document(row["note"]) or _read_document(description or "")
+    return {
+        "decision": decision,
+        "ticket_id": case["id"],
+        "ticket": case["name"],
+        "approval_id": row["id"],
+        "approver": (row["approver"] or {}).get("email"),
+        "decided_at": row["decided_at"],
+        "reason": row["reason"],
+        "requested_at": row["created_at"],
+        "kind": doc.get("Loại"),
+        "lead_id": doc.get("Lead"),
+        "followup_task_id": doc.get("Task [LIFE]"),
+        "recipient": doc.get("Người nhận"),
+        "channel": doc.get("Kênh"),
+        "subject": doc.get("Tiêu đề"),
+        "content": doc.get("content"),
+    }
+
+
+def _ticket_approvals(ticket_id: str) -> list[dict[str, Any]]:
+    """A ticket's approval requests, newest first."""
+    return _get("/api/cases/approvals/", {"case": ticket_id, "state": "all"})["approvals"]
+
+
+def _guard_approval_ticket(ticket_id: str, body: dict[str, Any]) -> None:
+    """A bot may not touch an approval ticket, except to retire a refused one."""
+    ticket = _get(f"/api/cases/{ticket_id}/")["cases_obj"]
+    if not _is_approval_ticket(ticket["name"]):
+        if _is_approval_ticket(body.get("name")):
+            raise ValueError(f"Refused: {_APPROVAL_TICKET} names are made by crm_request_approval")
+        return
+    rows = _ticket_approvals(ticket_id)
+    if body == {"status": "Rejected"} and rows and rows[0]["state"] in ("rejected", "cancelled"):
+        return
+    raise ValueError(
+        "Refused: an approval ticket is closed by the approver, and only after the "
+        "message is sent. Nothing was written. After a rejection, use "
+        "crm_request_approval with ticket_id for a new version, or set status "
+        "Rejected alone to drop it."
+    )
+
+
+def _guard_human_task(task_id: str, body: dict[str, Any]) -> None:
+    """[APPROVE] / [HUMAN] tasks belong to the person they are assigned to."""
+    if not {"status", "title", "assigned_to"} & set(body):
+        return
+    title = str(crm_get_task(task_id)["task"].get("title") or "").strip().upper()
+    if title.startswith(("[APPROVE]", "[HUMAN]")) and (
+        _norm(body.get("status")) == "completed" or "title" in body or "assigned_to" in body
+    ):
+        raise ValueError(
+            "Refused: this task waits for a person, who closes it in the CRM. Nothing was written."
+        )
+
+
+def _lead_interactions(lead_id: str) -> list[dict[str, Any]]:
+    return _get("/api/interactions/", {"lead": lead_id, "limit": 200})["interactions"]
+
+
+def _logged_outreach(interactions: list[dict[str, Any]], approval_id: str) -> dict[str, Any] | None:
+    marker = f"[approve:{approval_id}]"
+    return next((i for i in interactions if marker in (i.get("body") or "")), None)
 
 
 @mcp.tool()
@@ -320,12 +492,324 @@ def crm_get_opportunity(opportunity_id: str) -> Any:
 def crm_list_tasks(
     status: str | None = None,
     limit: int = 20,
+    offset: int = 0,
+    search: str | None = None,
+    lead: str | None = None,
+    opportunity: str | None = None,
+    account: str | None = None,
+    case: str | None = None,
+    project: str | None = None,
+    assigned_to: str | None = None,
+    due_before: str | None = None,
+    due_after: str | None = None,
 ) -> Any:
-    """List tasks (follow-ups, work items)."""
-    return _get(
+    """List tasks (follow-ups, work items). Rows have NO description: read the
+    content of a task (a [RESEARCH] result, an [MKT] draft) with crm_get_task.
+
+    Before creating a task, check for an existing one with a filter, e.g.
+    lead=<id> plus search="[RESEARCH]". An unfiltered page is not proof that a
+    task does not exist: rows are not in date order.
+
+    status: open (New + In Progress) | New | In Progress | Completed.
+    search: text in the title, e.g. a prefix such as "[MKT]" or a company name.
+    lead / opportunity / account / case / project: UUID of the linked record.
+    assigned_to: profile UUID, agent email or agent name (e.g. "Duc Tran").
+    due_before / due_after: YYYY-MM-DD, inclusive.
+    Returns tasks_count (all matches) and next_offset: while next_offset is not
+    null, call again with offset=next_offset and the same filters.
+    """
+    start = max(0, int(offset))
+    data = _get(
         "/api/tasks/",
-        {"status": status, "limit": _cap(limit)},
+        {
+            "status": _task_statuses(status),
+            "limit": _cap(limit),
+            "offset": start,
+            "search": search,
+            "lead": lead,
+            "opportunity": opportunity,
+            "account": account,
+            "case": case,
+            "project": project,
+            "assigned_to": _profile_id_for(assigned_to) if assigned_to else None,
+            "due_date__lte": due_before,
+            "due_date__gte": due_after,
+            "slim": True,
+        },
     )
+    end = start + len(data["tasks"])
+    return {
+        "tasks_count": data["tasks_count"],
+        "next_offset": end if data["tasks"] and end < data["tasks_count"] else None,
+        "totals": data["totals"],
+        "tasks": data["tasks"],
+    }
+
+
+@mcp.tool()
+def crm_get_task(task_id: str) -> Any:
+    """Get one task by id with its full description and comments."""
+    data = _get(f"/api/tasks/{task_id}/")
+    return {"task": data["task_obj"], "comments": data["comments"]}
+
+
+@mcp.tool()
+def crm_request_approval(
+    kind: str,
+    title: str,
+    content: str,
+    lead_id: str | None = None,
+    channel: str | None = None,
+    recipient: str | None = None,
+    subject: str | None = None,
+    followup_task_id: str | None = None,
+    context: str | None = None,
+    ticket_id: str | None = None,
+) -> Any:
+    """Ask Duc Tran to approve something, in the CRM's Tickets > Approvals queue.
+
+    Creates a ticket "[DUYỆT] <title>" and files its approval request. Sends
+    nothing to the customer. One request per customer and per message.
+    kind: send (message to a lead) | support_reply | deal | goal | kb | strategy |
+        handover | other.
+    title: short, e.g. "Gửi D+0 — Saigon Digital"; the ticket name allows 64
+        characters in all.
+    content: exactly what is to be approved; for send, the message word for word.
+    send also needs lead_id and channel: email | zalo | linkedin | whatsapp | sms |
+        call. recipient: only what the CRM holds. subject: for an email.
+    followup_task_id: the [LIFE] task this message belongs to.
+    context: one line on why, or ids of related records.
+    ticket_id: pass it only to submit a NEW version after a rejection.
+    An existing ticket of the same name is returned with duplicate=true.
+    """
+    if kind not in _APPROVAL_KINDS:
+        raise ValueError("kind must be one of: " + ", ".join(_APPROVAL_KINDS))
+    if not content.strip():
+        raise ValueError("content must hold what is to be approved")
+    name = f"{_APPROVAL_TICKET} {' '.join(title.split()).removeprefix(_APPROVAL_TICKET).strip()}"
+    if name == f"{_APPROVAL_TICKET} " or len(name) > 64:
+        raise ValueError(f"title is empty or too long: the ticket name has {len(name)} of 64 characters")
+    if channel is not None and channel not in _CHANNELS:
+        raise ValueError("channel must be one of: " + ", ".join(_CHANNELS))
+    if kind == "send":
+        if not lead_id or not channel:
+            raise ValueError("kind=send needs lead_id and channel")
+        _get(f"/api/leads/{lead_id}/")  # a wrong id fails here, before any write
+    if followup_task_id:
+        step = crm_get_task(followup_task_id)["task"]
+        if not str(step.get("title") or "").strip().upper().startswith("[LIFE]"):
+            raise ValueError("followup_task_id must be a [LIFE] task")
+        if (step.get("lead") or {}).get("id") != lead_id:
+            raise ValueError("followup_task_id belongs to another lead")
+    document = _approval_document(
+        {
+            "Loại": kind,
+            "Lead": lead_id,
+            "Task [LIFE]": followup_task_id,
+            "Người nhận": recipient or ("cần bổ sung" if kind == "send" else None),
+            "Kênh": channel,
+            "Tiêu đề": subject,
+            "Bối cảnh": context,
+        },
+        content,
+    )
+    if len(document) > 4096:
+        raise ValueError(f"content is too long: {len(document)} of 4096 characters")
+    rule = _approval_rule()
+
+    if ticket_id:
+        ticket = _get(f"/api/cases/{ticket_id}/")["cases_obj"]
+        rows = _ticket_approvals(ticket_id)
+        if not _is_approval_ticket(ticket["name"]):
+            raise ValueError(f"ticket_id must be a {_APPROVAL_TICKET} ticket")
+        if ticket["status"] == "Closed" or (rows and rows[0]["state"] in ("pending", "approved")):
+            state = rows[0]["state"] if rows else ticket["status"]
+            raise ValueError(f"Refused: this request is {state}, so its content cannot change.")
+        _patch(f"/api/cases/{ticket_id}/", {"description": document, "status": "New"})
+    else:
+        existing = _find_ticket_by_name(name)
+        if existing:
+            rows = _ticket_approvals(existing["id"])
+            if rows:
+                return {"duplicate": True, **_approval_view(rows[0], existing.get("description"))}
+            # A ticket whose request was never filed: finish the job.
+            ticket_id = existing["id"]
+            _patch(f"/api/cases/{ticket_id}/", {"description": document, "teams": [rule["match_team"]["id"]]})
+        else:
+            created = _post(
+                "/api/cases/",
+                {
+                    "name": name,
+                    "status": "New",
+                    "priority": "Normal",
+                    "description": document,
+                    "teams": [rule["match_team"]["id"]],
+                    "assigned_to": _resolve_assignees([PREFIX_AGENT_EMAIL["[HUMAN]"]]),
+                },
+            )
+            ticket_id = created["id"]
+    approval = _post(
+        f"/api/cases/{ticket_id}/request-approval/", {"rule_id": rule["id"], "note": document}
+    )
+    return {"duplicate": False, **_approval_view(approval)}
+
+
+@mcp.tool()
+def crm_check_approval(ticket_id: str) -> Any:
+    """Read the decision on a [DUYỆT] ticket, with the approved content.
+
+    decision, from the CRM's approval record:
+      pending   - nobody decided yet: wait.
+      approved  - the content may go out; a person sends it, then closes the ticket.
+      sent      - approved and the ticket is closed: call crm_log_outreach (kind=send).
+      rejected  - do not send; reason says why or what to change.
+      cancelled - the request was withdrawn.
+      none      - no request was filed on this ticket.
+    """
+    ticket = _get(f"/api/cases/{ticket_id}/")["cases_obj"]
+    rows = _ticket_approvals(ticket_id)
+    if not rows:
+        return {"decision": "none", "ticket_id": ticket_id, "ticket": ticket["name"]}
+    return _approval_view(rows[0], ticket.get("description"))
+
+
+@mcp.tool()
+def crm_list_approvals(decision: str = "all", lead_id: str | None = None, limit: int = 20) -> Any:
+    """List approval requests, newest first, each ticket's latest request only.
+
+    decision: all | pending | approved (decided, not sent yet) | sent | rejected |
+    cancelled; see crm_check_approval. A sent message to a lead also carries
+    "logged": false means crm_log_outreach still has to be called. counts covers
+    every request, whatever the limit. Contents are left out; read one with
+    crm_check_approval.
+    """
+    wanted = ("all", "pending", "approved", "sent", "rejected", "cancelled")
+    if decision not in wanted:
+        raise ValueError("decision must be one of: " + ", ".join(wanted))
+    latest: dict[str, dict[str, Any]] = {}
+    for row in _get("/api/cases/approvals/", {"state": "all"})["approvals"]:
+        if _is_approval_ticket(row["case_summary"]["name"]):
+            latest.setdefault(row["case_summary"]["id"], _approval_view(row))
+    views = [v for v in latest.values() if not lead_id or v["lead_id"] == lead_id]
+    counts: dict[str, int] = {}
+    for v in views:
+        counts[v["decision"]] = counts.get(v["decision"], 0) + 1
+    chosen = [v for v in views if decision in ("all", v["decision"])][: _cap(limit)]
+    timelines: dict[str, list[dict[str, Any]]] = {}
+    for v in chosen:
+        v.pop("content")
+        if v["decision"] == "sent" and v["kind"] == "send" and v["lead_id"]:
+            lead = v["lead_id"]
+            if lead not in timelines:
+                timelines[lead] = _lead_interactions(lead)
+            v["logged"] = _logged_outreach(timelines[lead], v["approval_id"]) is not None
+    return {"counts": counts, "approvals": chosen}
+
+
+@mcp.tool()
+def crm_list_interactions(lead_id: str, limit: int = 20) -> Any:
+    """List messages, calls and meetings logged on a lead, newest first."""
+    return _get("/api/interactions/", {"lead": lead_id, "limit": _cap(limit)})
+
+
+@mcp.tool()
+def crm_log_outreach(
+    ticket_id: str,
+    sent_text: str | None = None,
+    occurred_at: str | None = None,
+) -> Any:
+    """Record on the lead a message that a PERSON has already sent. Sends nothing.
+
+    Works only when crm_check_approval says "sent" for this [DUYỆT] ticket. Lead,
+    channel, subject and text come from the approved request.
+    sent_text: only when the person says they sent different words.
+    occurred_at: ISO time of sending, default now.
+    Also completes the [LIFE] task named in the request, and moves the lead to
+    "in process" when it has no status or is "assigned". Calling it twice does
+    not log twice. Problems in those later steps are returned in "warnings"; the
+    logged message stands.
+    """
+    state = crm_check_approval(ticket_id)
+    if state["decision"] != "sent":
+        raise ValueError(
+            f"Refused: decision is {state['decision']}, not sent. Nothing was written. "
+            "The approver approves it in Tickets > Approvals, sends it, then closes the ticket."
+        )
+    lead_id, channel = state["lead_id"], state["channel"]
+    if state["kind"] != "send" or not lead_id or channel not in _CHANNELS:
+        raise ValueError("This request is not a message to a lead; nothing was written")
+    text = (sent_text or state["content"] or "").strip()
+    if not text:
+        raise ValueError("The request holds no text; pass sent_text")
+
+    logged = _logged_outreach(_lead_interactions(lead_id), state["approval_id"])
+    result: dict[str, Any] = {"duplicate": logged is not None, "lead_id": lead_id}
+    if logged is None:
+        label = channel if _CHANNELS[channel] != channel else ""
+        payload = {
+            "lead": lead_id,
+            "kind": _CHANNELS[channel],
+            "direction": "outbound",
+            "subject": " — ".join(x for x in (label.capitalize(), state["subject"]) if x)[:200],
+            "body": f"{text}\n\n— Duyệt bởi {state['approver']} [approve:{state['approval_id']}]",
+        }
+        if occurred_at:
+            payload["occurred_at"] = occurred_at
+        logged = _post("/api/interactions/", payload)
+    result["interaction_id"] = logged.get("id")
+
+    # Safe to repeat, so a second call finishes what a failed first one left.
+    warnings: list[str] = []
+    try:
+        lead = _get(f"/api/leads/{lead_id}/")["lead_obj"]
+        if _norm(lead.get("status")) in ("", "assigned"):
+            _patch(f"/api/leads/{lead_id}/", {"status": "in process"})
+            result["lead_status"] = "in process"
+    except Exception as exc:
+        warnings.append(f"lead status: {exc}")
+    if state["followup_task_id"]:
+        try:
+            _patch(f"/api/tasks/{state['followup_task_id']}/", {"status": "Completed"})
+        except Exception as exc:
+            warnings.append(f"follow-up task: {exc}")
+    if warnings:
+        result["warnings"] = warnings
+    return result
+
+
+@mcp.tool()
+def crm_log_reply(
+    lead_id: str,
+    kind: str,
+    body: str,
+    subject: str | None = None,
+    occurred_at: str | None = None,
+) -> Any:
+    """Record on the lead a reply the customer sent. Use only words a person
+    gave you in the chat or in a CRM comment; never guess a reply.
+
+    kind: email | whatsapp | sms | call | meeting (Zalo / LinkedIn: use "sms" and
+        name the channel in subject). occurred_at: ISO time, default now.
+    An identical reply already logged is returned with duplicate=true.
+    """
+    if kind not in ("email", "whatsapp", "sms", "call", "meeting"):
+        raise ValueError("kind must be one of: email, whatsapp, sms, call, meeting")
+    if not body.strip():
+        raise ValueError("body must hold the customer's reply")
+    for i in _lead_interactions(lead_id):
+        if i.get("direction") == "inbound" and i.get("kind") == kind and _norm(i.get("body")) == _norm(body):
+            return {"duplicate": True, "interaction_id": i.get("id"), "lead_id": lead_id}
+    payload = {
+        "lead": lead_id,
+        "kind": kind,
+        "direction": "inbound",
+        "subject": (subject or "")[:200],
+        "body": body.strip(),
+    }
+    if occurred_at:
+        payload["occurred_at"] = occurred_at
+    logged = _post("/api/interactions/", payload)
+    return {"duplicate": False, "interaction_id": logged.get("id"), "lead_id": lead_id}
 
 
 @mcp.tool()
@@ -353,7 +837,7 @@ def crm_create_task(
         [RESEARCH] -> research-agent, [MKT] -> content-agent, [LIFE] -> lifecycle-agent,
         [PROSPECT] -> prospector-agent, [STRAT] / [STRATEGY] -> strategy-agent,
         [DELIV] / [DELIVERY] / [SUP] / [SUPPORT] -> delivery-agent
-        (@localhost); [APPROVE] / [HUMAN] -> Duc Tran (duc.tran@localhost, the
+        (@localhost); [HUMAN] -> Duc Tran (duc.tran@localhost, the
         human approver). Delivery aliases for assigned_to: "Delivery & Support",
         "delivery", "support", "delivery-agent@localhost". Human aliases for assigned_to: "Duc Tran", "duc",
         "duc.tran@localhost", "human", "owner", "approver".
@@ -396,6 +880,8 @@ def crm_create_task(
         raise ValueError(
             "A BottleCRM task links to at most one parent; pass only one of " + ", ".join(parents)
         )
+    if str(body["title"]).strip().upper().startswith("[APPROVE]"):
+        raise ValueError("Refused: ask for approval with crm_request_approval, not with a task")
     result = _post("/api/tasks/", body)
     if isinstance(result, dict):
         result = dict(result)
@@ -415,10 +901,16 @@ def crm_update_task(
     description: str | None = None,
     title: str | None = None,
     extra_json: str | dict[str, Any] | None = None,
+    append_description: str | None = None,
 ) -> Any:
-    """PATCH a task (status, description, title, or extra fields via extra_json)."""
-    import json
+    """PATCH a task (status, description, title, or extra fields via extra_json).
 
+    append_description adds text below the current description; use it to add
+    findings or notes. description REPLACES the whole text, so use it only to
+    rewrite the task. Pass one or the other.
+
+    [APPROVE] / [HUMAN] tasks are completed, renamed or reassigned only by people.
+    """
     body: dict[str, Any] = {}
     if status is not None:
         body["status"] = status
@@ -428,8 +920,16 @@ def crm_update_task(
         body["title"] = title
     if extra_json:
         body.update(_extra(extra_json))
+    if append_description and append_description.strip():
+        if "description" in body:
+            raise ValueError("Pass either description or append_description, not both")
+        body["description"] = ""  # filled in below, from the current text
     if not body:
         raise ValueError("Provide at least one field to update")
+    _guard_human_task(task_id, body)
+    if append_description and append_description.strip():
+        text = crm_get_task(task_id)["task"].get("description") or ""
+        body["description"] = f"{text.rstrip()}\n\n{append_description.strip()}".strip()
     return _patch(f"/api/tasks/{task_id}/", body)
 
 
@@ -816,8 +1316,9 @@ def crm_create_opportunity(
     """Create a deal/opportunity in the Pipeline.
 
     account: account UUID or account name. stage: PROSPECTING | QUALIFICATION |
-        PROPOSAL | NEGOTIATION | CLOSED_WON | CLOSED_LOST (labels accepted);
-        empty = first open stage of the default pipeline.
+        PROPOSAL | NEGOTIATION | CLOSED_LOST (labels accepted);
+        empty = first open stage of the default pipeline. Won stages are
+        refused: only Duc Tran closes a deal as won.
     closed_on: expected close date YYYY-MM-DD. probability: 0-100.
     extra_json: optional JSON object merged into the body (pipeline, opportunity_type, ...).
     """
@@ -840,6 +1341,7 @@ def crm_create_opportunity(
         body["description"] = description.strip()
     if extra_json:
         body.update(_extra(extra_json))
+    _refuse_won_stage(body)
     created = _post("/api/opportunities/", body)
     oid = created.get("id") if isinstance(created, dict) else None
     out: dict[str, Any] = {"id": oid, "result": created}
@@ -863,8 +1365,9 @@ def crm_update_opportunity(
 ) -> Any:
     """PATCH a deal/opportunity (move stage, change amount, close date, probability, notes).
 
-    stage: PROSPECTING | QUALIFICATION | PROPOSAL | NEGOTIATION | CLOSED_WON | CLOSED_LOST.
-    Only move a deal after the user confirms.
+    stage: PROSPECTING | QUALIFICATION | PROPOSAL | NEGOTIATION | CLOSED_LOST.
+    Only move a deal after the user confirms. Won stages are refused:
+    call crm_request_approval and Duc Tran closes the deal in the CRM.
     """
     body: dict[str, Any] = {}
     if stage is not None and str(stage).strip():
@@ -881,6 +1384,7 @@ def crm_update_opportunity(
         body.update(_extra(extra_json))
     if not body:
         raise ValueError("Provide at least one field to update")
+    _refuse_won_stage(body)
     result = _patch(f"/api/opportunities/{opportunity_id}/", body)
     out: dict[str, Any] = {"id": opportunity_id, "result": result}
     try:
@@ -1047,7 +1551,7 @@ def crm_create_project(
     """Create a delivery Project (POST /api/projects/).
 
     account (required by BottleCRM): account UUID or account name.
-    status: active | on_hold | completed | cancelled (default active).
+    status: active | on_hold | cancelled (default active); completed is refused.
     deal: optional Opportunity UUID. start_date / due_date: YYYY-MM-DD.
     assigned_to: profile UUID, agent email or agent name (e.g. "Delivery & Support").
     dedupe=true skips creation when a visible project with the same name exists
@@ -1077,6 +1581,7 @@ def crm_create_project(
         body.update(_extra(extra_json))
     if assigned_to:
         body["assigned_to"] = _resolve_assignees(assigned_to)
+    _refuse_completed_project(body)
     created = _post("/api/projects/", body)
     pid = created.get("id") if isinstance(created, dict) else None
     return {"duplicate": False, "id": pid, "project": created.get("project") if isinstance(created, dict) else created}
@@ -1095,9 +1600,9 @@ def crm_update_project(
 ) -> Any:
     """PATCH a Project (status, name, description, dates, assignees).
 
-    status: active | on_hold | completed | cancelled. Marking a project
-    completed (final handover / nghiem thu) needs Duc Tran's approval first:
-    queue an [APPROVE] task instead of completing it yourself.
+    status: active | on_hold | cancelled. completed (final handover / nghiem
+    thu) is refused: call crm_request_approval and Duc Tran completes the project
+    in the CRM.
     """
     body: dict[str, Any] = {}
     if name is not None:
@@ -1116,6 +1621,7 @@ def crm_update_project(
         body["assigned_to"] = _resolve_assignees(assigned_to)
     if not body:
         raise ValueError("Nothing to update")
+    _refuse_completed_project(body)
     return _patch(f"/api/projects/{project_id}/", body)
 
 
@@ -1204,6 +1710,8 @@ def crm_create_ticket(
     """
     if not (name or "").strip():
         raise ValueError("name is required")
+    if _is_approval_ticket(name):
+        raise ValueError("Refused: [DUYỆT] tickets are made by crm_request_approval")
     if len(name.strip()) > 64:
         raise ValueError(f"Ticket name is {len(name.strip())} characters; BottleCRM allows at most 64")
     if dedupe:
@@ -1246,7 +1754,8 @@ def crm_update_ticket(
 
     status: New | Assigned | Pending | Closed | Rejected | Duplicate.
     priority: Low | Normal | High | Urgent. Closing a ticket that involved a
-    customer reply still requires Duc Tran's approval of that reply ([APPROVE]).
+    customer reply still requires Duc Tran's approval of that reply
+    (crm_request_approval, kind=support_reply). [DUYỆT] tickets are refused here.
     """
     body: dict[str, Any] = {}
     if name is not None:
@@ -1267,6 +1776,7 @@ def crm_update_ticket(
         body["assigned_to"] = _resolve_assignees(assigned_to)
     if not body:
         raise ValueError("Nothing to update")
+    _guard_approval_ticket(ticket_id, body)
     result = _patch(f"/api/cases/{ticket_id}/", body)
     out: dict[str, Any] = {"result": result}
     try:
