@@ -47,6 +47,22 @@ MAX_TURNS = int(os.environ.get("BRIDGE_MAX_TURNS_PER_HOUR", "10"))
 HANDOFF = os.environ.get("BRIDGE_HANDOFF", "0") == "1"
 HUMAN = os.environ.get("BRIDGE_HUMAN", "duc.tran")  # local part of the CRM email
 BOT_EMAIL = os.environ.get("BRIDGE_BOT_EMAIL", "claude-agent@localhost")
+BOT_EMAILS = frozenset(
+    e.strip() for e in os.environ.get(
+        "BRIDGE_BOT_EMAILS",
+        ",".join([
+            BOT_EMAIL,
+            "prospector-agent@localhost",
+            "research-agent@localhost",
+            "content-agent@localhost",
+            "lifecycle-agent@localhost",
+            "coach-agent@localhost",
+            "strategy-agent@localhost",
+            "delivery-agent@localhost",
+            "auditor-agent@localhost",
+        ])
+    ).split(",") if e.strip()
+)
 # HH:MM of the morning report, and from when due follow-ups are looked at; empty
 # for neither. A report missed because the machine was off is not made up for.
 DAY_START = os.environ.get("BRIDGE_DAY_START", "08:00")
@@ -236,7 +252,8 @@ def _rows(path: str, key: str, total: str, **params: Any) -> Iterator[dict[str, 
 
 
 def _by_bot(user: dict[str, Any] | None) -> bool:
-    return (user or {}).get("email") == BOT_EMAIL
+    email = (user or {}).get("email") or ""
+    return email in BOT_EMAILS or email == BOT_EMAIL
 
 
 def approvals() -> list[dict[str, Any]]:
