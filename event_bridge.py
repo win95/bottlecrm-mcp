@@ -225,8 +225,7 @@ def approval_events(views: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
         if kind not in OWNER or decision == "cancelled":
             continue
         if decision == "sent" and kind != "send":
-            # Closed before the approval was read here: it still has to be acted on.
-            decision = "approved"
+            continue  # a support reply that went out: nothing to log on a lead
         if decision == "rejected" or (decision == "approved" and kind not in ("send", "support_reply")):
             bot = OWNER[kind]
         else:
@@ -298,10 +297,7 @@ def is_stale(event: dict[str, Any], data: dict[str, Any]) -> bool:
     if "approval_id" not in data:
         return False
     now = server.crm_check_approval(data["ticket_id"])
-    decision = now["decision"]
-    if decision == "sent" and data["kind"] != "send":
-        decision = "approved"
-    return now.get("approval_id") != data["approval_id"] or decision != event["action"]
+    return now.get("approval_id") != data["approval_id"] or now["decision"] != event["action"]
 
 
 def handle_direct(event: dict[str, Any], data: dict[str, Any]) -> str:

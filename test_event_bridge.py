@@ -98,12 +98,19 @@ class Bridge(unittest.TestCase):
             event, = eb.approval_events([view(decision, kind)])
             self.assertEqual(event["bot"], bot, (decision, kind))
 
-    def test_deal_closed_before_it_was_read_still_acts_once(self):
-        self.read(view("sent", kind="deal"))
-        self.read(view("approved", kind="deal"))
-        self.assertEqual(self.states(), {"approved": "queued"})
-        self.turn((0, {"threadId": "t", "since": 1}), (0, {"job": {}, "messages": []}))
-        self.assertEqual(self.states(), {"approved": "done"})
+    def test_only_a_message_becomes_sent_when_its_ticket_closes(self):
+        def seen(kind, status):
+            row = {
+                "id": A, "state": "approved", "approver": None, "decided_at": "", "reason": "", "created_at": "",
+                "case_summary": {"id": T, "name": "[DUYỆT] X", "status": status},
+                "note": eb.server._approval_document({"Loại": kind}, "nội dung"),
+            }
+            return eb.server._approval_view(row)["decision"]
+
+        for kind in eb.server._APPROVAL_KINDS:
+            self.assertEqual(seen(kind, "New"), "approved")
+            self.assertEqual(seen(kind, "Closed"), "sent" if kind in ("send", "support_reply") else "approved", kind)
+        self.assertEqual(list(eb.approval_events([view("sent", "support_reply")])), [])
 
     def test_rejection_starts_the_bot_once_and_reports(self):
         self.read(view("rejected"))

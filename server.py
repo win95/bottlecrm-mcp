@@ -313,6 +313,8 @@ _CHANNELS = {
     "email": "email", "whatsapp": "whatsapp", "sms": "sms", "call": "call",
     "zalo": "sms", "linkedin": "sms",
 }
+# Kinds whose approved content a person sends to the customer.
+_MESSAGE_KINDS = ("send", "support_reply")
 _CONTENT_START, _CONTENT_END = "--- NỘI DUNG ---", "--- HẾT ---"
 
 
@@ -352,14 +354,15 @@ def _approval_view(row: dict[str, Any], description: str | None = None) -> dict[
     """One approval request as the bots need it.
 
     The CRM records who decided and refuses the requester, so its state is the
-    evidence. It lets a gated ticket close only once approved; a person closes
-    it after sending, which is what "sent" means here.
+    evidence. It lets a gated ticket close only once approved; for a message, a
+    person closes it after sending, which is what "sent" means here. Any other
+    kind stays "approved" when its ticket closes: the work may still be to do.
     """
     case = row["case_summary"]
-    decision = row["state"]
-    if decision == "approved" and case["status"] == "Closed":
-        decision = "sent"
     doc = _read_document(row["note"]) or _read_document(description or "")
+    decision = row["state"]
+    if decision == "approved" and case["status"] == "Closed" and doc.get("Loại") in _MESSAGE_KINDS:
+        decision = "sent"
     return {
         "decision": decision,
         "ticket_id": case["id"],
@@ -660,8 +663,11 @@ def crm_check_approval(ticket_id: str) -> Any:
 
     decision, from the CRM's approval record:
       pending   - nobody decided yet: wait.
-      approved  - the content may go out; a person sends it, then closes the ticket.
-      sent      - approved and the ticket is closed: call crm_log_outreach (kind=send).
+      approved  - send, support_reply: a person sends it, then closes the ticket.
+                  Other kinds: do what was approved, whether or not the ticket is
+                  closed, after checking it was not done already.
+      sent      - only send, support_reply: approved and the ticket is closed. For
+                  kind=send call crm_log_outreach.
       rejected  - do not send; reason says why or what to change.
       cancelled - the request was withdrawn.
       none      - no request was filed on this ticket.
@@ -677,8 +683,8 @@ def crm_check_approval(ticket_id: str) -> Any:
 def crm_list_approvals(decision: str = "all", lead_id: str | None = None, limit: int = 20) -> Any:
     """List approval requests, newest first, each ticket's latest request only.
 
-    decision: all | pending | approved (decided, not sent yet) | sent | rejected |
-    cancelled; see crm_check_approval. A sent message to a lead also carries
+    decision: all | pending | approved | sent | rejected | cancelled; see
+    crm_check_approval. A sent message to a lead also carries
     "logged": false means crm_log_outreach still has to be called. counts covers
     every request, whatever the limit. Contents are left out; read one with
     crm_check_approval.
@@ -902,8 +908,11 @@ def crm_update_task(
     title: str | None = None,
     extra_json: str | dict[str, Any] | None = None,
     append_description: str | None = None,
+    due_date: str | None = None,
 ) -> Any:
-    """PATCH a task (status, description, title, or extra fields via extra_json).
+    """PATCH a task (status, description, title, due_date, or extra fields via extra_json).
+
+    due_date: YYYY-MM-DD.
 
     append_description adds text below the current description; use it to add
     findings or notes. description REPLACES the whole text, so use it only to
@@ -918,6 +927,8 @@ def crm_update_task(
         body["description"] = description
     if title is not None:
         body["title"] = title
+    if due_date is not None:
+        body["due_date"] = due_date
     if extra_json:
         body.update(_extra(extra_json))
     if append_description and append_description.strip():
@@ -1669,6 +1680,8 @@ def crm_list_tickets(
 
     search matches ticket name or description. status: New | Assigned | Pending |
     Closed | Rejected. priority: Low | Normal | High | Urgent.
+    Tickets named "[DUYỆT] ..." are approval requests, not customer support: leave
+    them out of support work and counts (open_count includes them).
     Note: the MCP token belongs to a USER profile, so only tickets it created,
     is assigned to, or watches are visible. Returns {"cases": [...], ...}.
     """
