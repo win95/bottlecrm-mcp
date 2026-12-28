@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 import uuid
+from datetime import datetime, timedelta
 from unittest import mock
 
 import event_bridge as eb
@@ -181,6 +182,51 @@ class Bridge(unittest.TestCase):
             ("d", "Lỗi", "New", bot), ("e", "Từ email", "New", None))]
         with mock.patch.object(eb.server, "_get", return_value={"cases": cases, "cases_count": 5}):
             self.assertEqual([e["key"] for e in eb.ticket_events()], ["ticket:a", "ticket:e"])
+
+    # scheduled work
+    def test_morning_report_once_per_working_day_and_never_late(self):
+        def at(day, hour, minute=0):
+            now = datetime(2026, 12, day, hour, minute, tzinfo=eb.TZ)
+            eb.collect(self.store, "schedule", eb.morning_events(now), baseline=False)
+            return len(self.store.recent(50))
+
+        self.assertEqual([at(28, 7, 59), at(28, 8), at(28, 8, 5)], [0, 1, 1])  # Monday
+        self.assertEqual([at(29, 8, 10), at(29, 11)], [1, 1])  # machine switched on too late
+        self.assertEqual(at(27, 8), 1)  # Sunday
+        with mock.patch.object(eb, "DAY_START", ""):
+            self.assertEqual(at(30, 8), 1)
+
+    def test_followup_waits_for_the_step_before_it(self):
+        now = datetime(2026, 12, 30, 9, tzinfo=eb.TZ)
+        tasks = [{"id": d, "lead": {"id": LEAD}, "due_date": due, "title": f"[LIFE] {d}"}
+                 for d, due in (("D+7", "2027-01-03"), ("D+3", "2026-12-30"))]
+
+        def due(*history, views=(), now=now, tasks=tasks):
+            with mock.patch.object(eb.server, "_get", return_value={"tasks": tasks, "tasks_count": len(tasks)}), \
+                    mock.patch.object(eb.server, "_lead_interactions", return_value=list(history)):
+                return [e["key"] for e in eb.followup_events(list(views), now)]
+
+        sent = reply("s", "outbound", "2026-12-27T03:00:00Z")
+        self.assertEqual(due(sent), ["life:D+3:2026-12-30"])
+        self.assertEqual(due(), [])  # nothing sent yet
+        self.assertEqual(due(sent, reply()), [])  # the customer answered
+        self.assertEqual(due(sent, now=now.replace(hour=7)), [])
+        self.assertEqual(due(sent, now=now - timedelta(days=1)), [])
+        late = reply("s", "outbound", "2026-12-28T03:00:00Z")  # D+0 went out a day late
+        self.assertEqual(due(late), [])
+        self.assertEqual(due(late, now=now + timedelta(days=1)), ["life:D+3:2026-12-30"])
+        self.assertEqual(due(sent, views=[view("pending")]), [])
+        self.assertEqual(due(sent, views=[view("sent")]), ["life:D+3:2026-12-30"])
+        self.assertEqual(due(sent, tasks=tasks[:1]), [])  # D+3 done, D+7 not due
+
+    def test_scheduled_turn_that_failed_starts_over(self):
+        self.store.add(eb._event("morning:2026-12-28", "morning", eb.COACH))
+        omb = self.turn((0, {"threadId": "t", "since": 1}), (1, {"job": {}}))
+        self.assertNotIn("tối đa 5 dòng", omb.call_args_list[0].args[2])
+        self.assertEqual(self.states(), {"2026-12-28": "queued"})
+        self.store.update("morning:2026-12-28", due=0)
+        self.turn((0, {"threadId": "t2", "since": 1}), (0, {"job": {}}))
+        self.assertEqual(self.states(), {"2026-12-28": "done"})
 
     def test_every_prompt_fills_with_ids_only(self):
         ids = dict.fromkeys(("ticket_id", "kind", "interaction_id", "lead_id", "opportunity_id", "task_id"), "ID")
