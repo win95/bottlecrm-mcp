@@ -1,0 +1,328 @@
+"""The agent team's mailbox (Gmail), used by event_bridge.py only.
+
+No bot can read the password or send a mail: this fixed code does, and only
+ - an email a person approved in the CRM, word for word;
+ - the result of an order, to the person on the allow list who gave it;
+ - a fixed "we received your mail" to a customer who wrote.
+
+Incoming mail is an order only when its sender is on the allow list AND Gmail
+verified that sender. Anything else is a customer's words: kept as data in the
+CRM, never put in a prompt.
+
+Settings are read again on every use, so MAIL_MODE=off stops it at once.
+    off    nothing is read or sent
+    test   as live, but nothing goes to an address outside MAIL_ALLOWED, and mail
+           from others stays untouched in the mailbox
+    live   customers too
+"""
+
+from __future__ import annotations
+
+import html
+import imaplib
+import os
+import re
+import smtplib
+import ssl
+from dataclasses import dataclass
+from email import message_from_bytes, policy
+from email.headerregistry import Address
+from email.message import EmailMessage
+from email.utils import getaddresses, make_msgid
+
+SETTINGS = os.environ.get("MAIL_SETTINGS", "/run/secrets/agent-mail/gmail.env")
+IMAP_HOST, SMTP_HOST = "imap.gmail.com", "smtp.gmail.com"
+# What Gmail calls itself in the verdict it puts on top of each incoming mail.
+VERIFIER = "mx.google.com"
+FETCH_BYTES = 2_000_000  # enough for any text; attachments stay in the mailbox
+TIMEOUT = 30
+
+
+class Refused(Exception):
+    """This mail must not go out. Trying again would not change that."""
+
+
+class Unsure(Exception):
+    """The connection broke while handing the mail over: it may have gone out."""
+
+
+class Later(Exception):
+    """Not now, but the same mail may go out later."""
+
+
+@dataclass(frozen=True)
+class Config:
+    mode: str
+    address: str
+    password: str
+    name: str
+    company: str
+    allowed: frozenset[str]
+    per_day: int
+
+    @property
+    def on(self) -> bool:
+        return self.mode in ("test", "live")
+
+
+OFF = Config("off", "", "", "", "", frozenset(), 0)
+
+
+def config(path: str | None = None) -> Config:
+    try:
+        with open(path or SETTINGS, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return OFF
+    values = {}
+    for line in lines:
+        name, found, value = line.partition("=")
+        if found and not name.strip().startswith("#"):
+            values[name.strip()] = value.strip().strip("\"'")
+    mode = values.get("MAIL_MODE", "off").lower()
+    address = values.get("MAIL_ADDRESS", "").lower()
+    # Google shows an app password in groups of four.
+    password = values.get("MAIL_APP_PASSWORD", "").replace(" ", "")
+    if mode not in ("test", "live") or not address or not password:
+        return OFF
+    allowed = {a.strip().lower() for a in values.get("MAIL_ALLOWED", "").split(",")}
+    per_day = values.get("MAIL_MAX_PER_DAY", "")
+    return Config(
+        mode, address, password, values.get("MAIL_FROM_NAME", ""), values.get("MAIL_COMPANY", ""),
+        frozenset(a for a in allowed if is_address(a) and a != address),
+        int(per_day) if per_day.isdigit() else 20,
+    )
+
+
+def is_address(text: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", text or ""))
+
+
+# --- Reading --------------------------------------------------------------------
+
+
+@dataclass
+class Mail:
+    message_id: str
+    sender: str
+    name: str
+    subject: str
+    text: str
+    references: list[str]
+    verified: bool
+    automatic: bool
+    attachments: list[str]
+
+
+def parse(raw: bytes) -> Mail:
+    msg = message_from_bytes(raw, policy=policy.default)
+    senders = getaddresses([str(h) for h in msg.get_all("From", [])])
+    name, sender = senders[0] if len(senders) == 1 else ("", "")
+    sender = sender.lower() if is_address(sender) else ""
+    refs = " ".join(str(msg.get(h, "")) for h in ("In-Reply-To", "References"))
+    return Mail(
+        message_id=str(msg.get("Message-ID", "")).strip(),
+        sender=sender,
+        name=" ".join(name.split())[:80],
+        subject=" ".join(str(msg.get("Subject", "")).split())[:200],
+        text=_text(msg),
+        references=re.findall(r"<[^<>\s]+>", refs),
+        verified=bool(sender) and _verified(msg, sender),
+        automatic=_automatic(msg, sender),
+        attachments=[str(p.get_filename())[:80] for p in msg.iter_attachments() if p.get_filename()][:10]
+        if msg.is_multipart() else [],
+    )
+
+
+def _verified(msg: EmailMessage, sender: str) -> bool:
+    """Whether Gmail found that the From domain itself vouches for this mail.
+
+    Only the topmost verdict counts: Gmail adds its own above whatever the mail
+    already carried, and a sender can write any header below it.
+    """
+    verdicts = msg.get_all("Authentication-Results", [])
+    if not verdicts:
+        return False
+    who, _, results = " ".join(str(verdicts[0]).split()).partition(";")
+    if who.strip().lower() != VERIFIER:
+        return False
+    domain = sender.rpartition("@")[2]
+    # Comments and quoted strings can hold text the sender chose.
+    parts = re.sub(r'"[^"]*"|\([^()]*\)', " ", results).lower().split(";")
+    if any(re.match(r"\s*dmarc=(?!pass\b)", part) for part in parts):
+        return False
+    for part in parts:
+        # dmarc=pass already means that DKIM or SPF passed for the From domain. Many
+        # small domains have no DMARC record, so those two count by themselves too.
+        if re.match(r"\s*dmarc=pass\b", part) and re.search(rf"\bheader\.from={re.escape(domain)}(\s|$)", part):
+            return True
+        if re.match(r"\s*spf=pass\b", part) and re.search(rf"\bsmtp\.mailfrom={re.escape(sender)}(\s|$)", part):
+            return True
+        if re.match(r"\s*dkim=pass\b", part) and re.search(
+            rf"\bheader\.(i=\S*@|d=){re.escape(domain)}(\s|$)", part
+        ):
+            return True
+    return False
+
+
+def _automatic(msg: EmailMessage, sender: str) -> bool:
+    """Newsletters, out-of-office answers, bounces: nobody waits for an answer."""
+    return (
+        str(msg.get("Auto-Submitted", "no")).split(";")[0].strip().lower() != "no"
+        or str(msg.get("Precedence", "")).strip().lower() in ("bulk", "junk", "list", "auto_reply")
+        or any(msg.get(h) for h in ("List-Id", "List-Unsubscribe", "X-Autoreply", "X-Failed-Recipients"))
+        or str(msg.get("Return-Path", "x")).strip() == "<>"
+        or bool(re.match(r"(mailer-daemon|postmaster|no-?reply|do-?not-?reply|notifications?)@", sender))
+    )
+
+
+def _text(msg: EmailMessage) -> str:
+    try:
+        part = msg.get_body(("plain", "html"))
+        body = part.get_content() if part else ""
+        if part and part.get_content_type() == "text/html":
+            body = re.sub(r"(?is)<(script|style|head)\b.*?</\1>", " ", body)
+            body = re.sub(r"(?i)<br\s*/?>|</(p|div|tr|li|h\d)>", "\n", body)
+            body = html.unescape(re.sub(r"(?s)<[^>]*>", " ", body))
+    except (LookupError, KeyError, ValueError):  # unknown charset or broken part
+        body = ""
+    lines = [" ".join(line.split()) for line in str(body).replace("\x00", "").splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+# The line above a quoted mail; mail programs wrap it over up to three lines.
+_QUOTE = re.compile(
+    r"^((On|Vào) .{5,300}(wrote|đã viết):$|-{2,} ?(Original Message|Thư gốc)|_{10,}$)"
+)
+
+
+def new_words(text: str) -> str:
+    """The text above the quoted mail; all of it when nothing is left."""
+    kept: list[str] = []
+    lines = text.splitlines()
+    for n, line in enumerate(lines):
+        if any(_QUOTE.match(" ".join(lines[n:end])) for end in (n + 1, n + 2, n + 3)):
+            break
+        if not line.startswith(">"):
+            kept.append(line)
+    return "\n".join(kept).strip() or text
+
+
+_OPT_OUT = re.compile(
+    r"\b(unsubscribe|opt[ -]?out|stop (emailing|contacting)|do not (contact|email)"
+    r"|(đừng|dừng|ngừng|ngưng) (gửi|nhận)( \w+){0,3} (nữa|thêm|email|thư|tin)"
+    r"|không (muốn )?(gửi|nhận|liên hệ|liên lạc)(?! được)( \w+){0,3} nữa"
+    r"|không muốn (nhận|bị)|đừng (liên hệ|liên lạc)|không liên (hệ|lạc) lại(?! được)"
+    r"|(đừng|không) làm phiền|(hủy|huỷ) đăng ký|từ chối nhận)\b",
+    re.IGNORECASE,
+)
+
+
+def opted_out(text: str) -> bool:
+    """A clear "do not write to me". The words are ones a customer uses to end
+    contact; a wrong match only means that a person sends the next mail."""
+    return bool(_OPT_OUT.search(text))
+
+
+def unread_after(cfg: Config, validity: str | None, last: int) -> tuple[str, int, list[tuple[int, bytes]]]:
+    """(validity, highest uid, new mails). The first look at a mailbox, or at one
+    that was rebuilt, returns no mail: what is already there is not ours to handle.
+    Reads without marking anything as read."""
+    box = imaplib.IMAP4_SSL(IMAP_HOST, ssl_context=ssl.create_default_context(), timeout=TIMEOUT)
+    try:
+        box.login(cfg.address, cfg.password)
+        box.select("INBOX", readonly=True)
+        now = (box.response("UIDVALIDITY")[1][0] or b"").decode()
+        uids = sorted(int(u) for u in box.uid("SEARCH", None, "ALL")[1][0].split())
+        if validity != now:
+            return now, uids[-1] if uids else 0, []
+        mails = []
+        for uid in [u for u in uids if u > last][:20]:
+            answer = box.uid("FETCH", str(uid), f"(BODY.PEEK[]<0.{FETCH_BYTES}>)")[1]
+            raw = next((x[1] for x in answer if isinstance(x, tuple)), None)
+            if raw:
+                mails.append((uid, raw))
+        return now, last, mails
+    finally:
+        try:
+            box.logout()
+        except (OSError, imaplib.IMAP4.error):
+            pass
+
+
+# --- Sending --------------------------------------------------------------------
+
+# "[Tên người gửi]", "{{name}}": a draft nobody finished. [QC] and [AD] are the
+# labels the law asks for on advertising.
+_BLANK = re.compile(r"\[(?!(?:QC|AD|DEMO)\])[^\]\[\n]{2,60}\](?!\()|\{\{|cần bổ sung", re.IGNORECASE)
+
+
+def check(cfg: Config, to: str, text: str) -> None:
+    if not cfg.on:
+        raise Refused("hộp thư của hệ thống đang tắt")
+    if not is_address(to):
+        raise Refused("người nhận không phải một địa chỉ email")
+    if to.lower() == cfg.address:
+        raise Refused("người nhận là chính hộp thư của hệ thống")
+    if cfg.mode == "test" and to.lower() not in cfg.allowed:
+        raise Refused("đang ở chế độ thử, chỉ gửi tới địa chỉ trong danh sách cho phép")
+    if not text.strip():
+        raise Refused("thư không có nội dung")
+
+
+def unfinished(*texts: str) -> str | None:
+    """A placeholder still in the text, if any."""
+    return next((m.group(0) for t in texts if (m := _BLANK.search(t or ""))), None)
+
+
+def compose(
+    cfg: Config, to: str, subject: str, text: str, message_id: str,
+    reply_to: str | None = None, automatic: bool = False,
+) -> EmailMessage:
+    msg = EmailMessage(policy=policy.SMTP)
+    msg["From"] = Address(cfg.name or cfg.company, addr_spec=cfg.address)
+    msg["To"] = Address(addr_spec=to)
+    msg["Subject"] = " ".join(subject.split())[:200]
+    msg["Message-ID"] = message_id
+    if reply_to and re.fullmatch(r"<[^<>\s]+>", reply_to):
+        msg["In-Reply-To"] = reply_to
+        msg["References"] = reply_to
+    if automatic:
+        msg["Auto-Submitted"] = "auto-replied"
+    msg.set_content(text.strip() + "\n")
+    return msg
+
+
+def new_id(cfg: Config) -> str:
+    return make_msgid(domain=cfg.address.rpartition("@")[2])
+
+
+def transmit(cfg: Config, msg: EmailMessage) -> None:
+    """Hand one mail to Gmail. Any other exception than Unsure means it did not go."""
+    smtp = smtplib.SMTP_SSL(SMTP_HOST, 465, timeout=TIMEOUT, context=ssl.create_default_context())
+    try:
+        smtp.login(cfg.address, cfg.password)
+        code, answer = smtp.mail(cfg.address)
+        if code != 250:
+            raise RuntimeError(f"Gmail refused the sender: {code} {answer[:200]!r}")
+        code, answer = smtp.rcpt(str(msg["To"].addresses[0].addr_spec))
+        if code not in (250, 251):
+            raise Refused(f"Gmail không nhận người nhận này ({code})") if code >= 500 else RuntimeError(f"rcpt {code}")
+        try:
+            code, answer = smtp.data(msg.as_bytes())
+        except smtplib.SMTPDataError:
+            raise  # answered before the text went over
+        except (OSError, smtplib.SMTPException) as exc:
+            raise Unsure(str(exc)) from exc
+        if code != 250:
+            raise RuntimeError(f"Gmail refused the mail: {code} {answer[:200]!r}")
+    finally:
+        smtp.close()
+
+
+def try_login(cfg: Config) -> None:
+    """Raises when Gmail refuses this address and password. Sends nothing."""
+    unread_after(cfg, None, 0)
+    with smtplib.SMTP_SSL(SMTP_HOST, 465, timeout=TIMEOUT, context=ssl.create_default_context()) as smtp:
+        smtp.login(cfg.address, cfg.password)
+

@@ -229,7 +229,7 @@ class Bridge(unittest.TestCase):
         self.assertEqual(self.states(), {"2026-12-28": "done"})
 
     def test_every_prompt_fills_with_ids_only(self):
-        ids = dict.fromkeys(("ticket_id", "kind", "interaction_id", "lead_id", "opportunity_id", "task_id"), "ID")
+        ids = dict.fromkeys(("ticket_id", "kind", "interaction_id", "lead_id", "opportunity_id", "task_id", "short"), "ID")
         for text in eb.PROMPTS.values():
             self.assertNotIn("{", text.format(**ids))
 
