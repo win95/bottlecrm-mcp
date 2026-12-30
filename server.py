@@ -730,8 +730,10 @@ def crm_get_history(
     object: lead | contact | account | deal (opportunity) | ticket | task.
     field: only changes of this field, by its name, e.g. "status".
     offset: "next_offset" of the page before; null there means no more.
-    via: person | bulk | import | api | automation | system. Every bot and the
-    event bridge share one CRM account, so "api" cannot tell which bot it was.
+    via: person | bulk | import | api | automation | system. For "api", actor is
+    the bot that made the change, e.g. "Lifecycle Agent"; "claude-agent" is the
+    event bridge or an operator's script. Up to 2026-12-28 all bots shared
+    "claude-agent", so an entry of that time cannot tell which bot it was.
     Creating a record is not an entry, and changes before the CRM upgrade of
     2026-12-28 were not kept: an empty history does not prove nothing changed.
     """
