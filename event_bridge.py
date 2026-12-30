@@ -7,7 +7,9 @@ Bots -> CRM: writes what happened back as an internal note on the ticket; the
 note mentions the approver, so the CRM's own notification bell shows it.
 
 Steps that need no judgement are done here, without a bot turn. Only the others
-start a bot, one at a time and at most MAX_TURNS an hour.
+start a bot, one at a time and at most MAX_TURNS an hour, the most urgent first
+(RANK). New leads (HANDOFF) are graded by rule, use only part of the hourly turns,
+and stop when too much already waits for a person.
 
 Mail (mail_channel.py, off unless set up): people on the allow list give orders by
 mail and get the result back; a customer's mail goes into the CRM and wakes the
@@ -37,7 +39,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta
 from email.utils import getaddresses
 from typing import Any
@@ -75,6 +77,9 @@ BOT_EMAILS = frozenset(
 )
 # HH:MM of the morning report, and from when due follow-ups are looked at; empty
 # for neither. A report missed because the machine was off is not made up for.
+RESERVED = int(os.environ.get("BRIDGE_RESERVED_TURNS", "3"))  # of MAX_TURNS, never spent on cold leads
+MAX_WAITING = int(os.environ.get("BRIDGE_MAX_WAITING", "10"))  # things waiting for a person; then no new cold lead
+LEAD_POLL = 120
 DAY_START = os.environ.get("BRIDGE_DAY_START", "08:00")
 MORNING_WINDOW = timedelta(minutes=10)  # room for a slow or failing CRM read
 TZ = ZoneInfo(os.environ.get("BRIDGE_TZ", "Asia/Ho_Chi_Minh"))
@@ -215,6 +220,23 @@ PROMPTS = {
     ),
 }
 
+# Who goes first when several turns wait: a customer, a person who gave an order,
+# what a person decided, daily work, then leads. A lead already begun is finished
+# before the next one starts.
+RANK = {
+    "reply": 0, "mail": 0, "ticket": 0, "order": 1, "rejected": 2, "approved": 3, "won": 3,
+    "morning": 4, "followup": 4, "mkt": 6, "research": 7, "lead": 8,
+}
+LEAD_WORK = ("lead", "research", "mkt")
+HOT_RANK = 5  # lead work for somebody who contacted us
+
+# Lead sources that mean the customer came to us.
+INBOUND = {"call", "email", "web form", "website", "whatsapp", "walk-in", "referral", "partner",
+           "existing customer", "meta ads", "google ads", "linkedin ads"}
+ICP_INDUSTRIES = {
+    i.strip().upper() for i in os.environ.get("BRIDGE_ICP_INDUSTRIES", "ADVERTISING").split(",") if i.strip()
+}
+
 log = logging.getLogger("event-bridge")
 
 
@@ -276,14 +298,28 @@ class Store:
             time.time(),
         )
 
-    def next_turn(self) -> dict[str, Any] | None:
-        """A turn already running (after a restart), else the oldest one due."""
+    def next_turn(self, may_start: Callable[[dict[str, Any]], bool] = lambda _e: True) -> dict[str, Any] | None:
+        """A turn already running (after a restart), else the most urgent one due
+        that may start now, the oldest first among equals."""
         rows = self._all(
             "SELECT * FROM event WHERE bot IS NOT NULL AND (state='running' OR (state='queued' AND due<=?)) "
-            "ORDER BY state='running' DESC, seen, rowid LIMIT 1",
+            "ORDER BY state='running' DESC, seen, rowid",
             time.time(),
         )
-        return rows[0] if rows else None
+        if rows and rows[0]["state"] == "running":
+            return rows[0]
+        return min(filter(may_start, rows), key=urgency, default=None)
+
+    def refresh_leads(self, events: list[dict[str, Any]]) -> None:
+        """Bring queued lead work up to date: new grades, and out with what is no
+        longer wanted. It comes back by itself if it is wanted again."""
+        wanted = {e["key"]: json.dumps(e["data"], ensure_ascii=False) for e in events}
+        marks = ",".join("?" * len(LEAD_WORK))
+        for row in self._all(f"SELECT key, data FROM event WHERE state='queued' AND action IN ({marks})", *LEAD_WORK):
+            if row["key"] not in wanted:
+                self._run("DELETE FROM event WHERE key=? AND state='queued'", row["key"])
+            elif row["data"] != wanted[row["key"]]:
+                self._run("UPDATE event SET data=? WHERE key=? AND state='queued'", wanted[row["key"]], row["key"])
 
     def turns_last_hour(self) -> int:
         return self._all("SELECT count(*) AS n FROM event WHERE started>?", time.time() - 3600)[0]["n"]
@@ -472,14 +508,97 @@ def ticket_events() -> Iterator[dict[str, Any]]:
             yield _event(f"ticket:{case['id']}", "ticket", DELIVERY, ticket_id=case["id"])
 
 
-def handoff_events() -> Iterator[dict[str, Any]]:
-    for lead in server._lead_rows(server._get("/api/leads/", {"limit": 50})):
-        yield _event(f"lead:{lead['id']}", "lead", "Researcher", lead_id=lead["id"])
-    for prefix, action, bot in (("[RESEARCH]", "research", "Content"), ("[MKT]", "mkt", LIFECYCLE)):
+def open_leads() -> Iterator[dict[str, Any]]:
+    offset = 0
+    while True:
+        page = server._get("/api/leads/", {"limit": 50, "offset": offset})["open_leads"]
+        yield from page["open_leads"]
+        offset += len(page["open_leads"])
+        if not page["open_leads"] or offset >= page["leads_count"]:
+            return
+
+
+def grade(lead: dict[str, Any]) -> tuple[str, int]:
+    """What a new lead is worth, by rule and without a bot: "hot" came to us, "fit"
+    can be worked on (higher score first), "thin" lacks a website or a way to
+    reach them, "skip" is not for the pipeline."""
+    source, by_bot = (lead["source"] or "").lower(), _by_bot(lead["created_by"])
+    if "[DEMO]" in (lead["title"] or "").upper() or lead["is_sample"]:
+        return "skip", 0
+    if lead["status"] not in (None, "", "assigned"):
+        return "skip", 0  # somebody works on it, or it is over
+    if by_bot and source == "email":
+        return "skip", 0  # wrote to our mailbox: Lifecycle is already answering
+    if not (lead["phone"] or lead["email"]):
+        return "thin", 0
+    if lead["last_enquiry_at"] or (source in INBOUND and not by_bot):
+        return "hot", 0
+    if not lead["website"] or lead["rating"] == "COLD":
+        return "thin", 0
+    # An email address counts most: that message goes out by itself once approved.
+    score = 2 * bool(lead["email"]) + ((lead["industry"] or "").upper() in ICP_INDUSTRIES)
+    return "fit", score + {"HOT": 2, "WARM": 1}.get(lead["rating"], 0)
+
+
+def lead_plan() -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """The next pipeline step of every lead that needs one, and how many leads
+    without research have which grade."""
+    tasks: dict[str, dict[str, str]] = {}  # prefix -> lead -> newest task
+    for prefix in ("[RESEARCH]", "[MKT]", "[LIFE]"):
+        tasks[prefix] = {}
         for task in _rows("/api/tasks/", "tasks", "tasks_count", search=prefix, slim=True):
             lead = task["lead"]["id"] if isinstance(task["lead"], dict) else task["lead"]
             if lead and task["title"].strip().upper().startswith(prefix):
-                yield _event(f"task:{task['id']}", action, bot, task_id=task["id"], lead_id=lead)
+                tasks[prefix].setdefault(lead, task["id"])
+    events, counts = [], dict.fromkeys(("hot", "fit", "thin"), 0)
+    for lead in {row["id"]: row for row in open_leads()}.values():
+        (kind, score), id = grade(lead), lead["id"]
+        if kind == "skip":
+            continue
+        data = {"lead_id": id, "hot": kind == "hot", "score": score}
+        if id in tasks["[LIFE]"]:
+            continue
+        if id in tasks["[MKT]"]:
+            events.append(_event(f"task:{tasks['[MKT]'][id]}", "mkt", LIFECYCLE, task_id=tasks["[MKT]"][id], **data))
+        elif id in tasks["[RESEARCH]"]:
+            events.append(_event(f"task:{tasks['[RESEARCH]'][id]}", "research", "Content", task_id=tasks["[RESEARCH]"][id], **data))
+        else:
+            counts[kind] += 1
+            if kind != "thin":
+                events.append(_event(f"lead:{id}", "lead", "Researcher", **data))
+    return events, counts
+
+
+def urgency(event: dict[str, Any]) -> tuple[int, int]:
+    if event["action"] not in LEAD_WORK:
+        return RANK.get(event["action"], 4), 0
+    data = json.loads(event["data"])
+    return HOT_RANK if data.get("hot") else RANK[event["action"]], -data.get("score", 0)
+
+
+def waiting_for_person(views: list[dict[str, Any]]) -> int:
+    """Requests to decide, and approved messages that nobody has sent yet."""
+    return sum(
+        v["decision"] == "pending" or (v["decision"] == "approved" and v["kind"] in ("send", "support_reply"))
+        for v in views
+    )
+
+
+def may_start(store: Store) -> Callable[[dict[str, Any]], bool]:
+    """Which turns may start now. Only work on leads is ever held back."""
+    room = store.turns_last_hour() < MAX_TURNS - RESERVED
+    waiting = int(store.meta("waiting") or 0)
+
+    def allowed(event: dict[str, Any]) -> bool:
+        if event["action"] not in LEAD_WORK:
+            return True
+        if not HANDOFF:
+            return False
+        if json.loads(event["data"]).get("hot"):
+            return True
+        return room and (event["action"] != "lead" or waiting < MAX_WAITING)
+
+    return allowed
 
 
 def collect(store: Store, source: str, events: Iterator[dict[str, Any]], baseline: bool = True) -> None:
@@ -919,6 +1038,7 @@ def run_turn(store: Store, event: dict[str, Any]) -> None:
 
 def poll_once(store: Store, slow: bool) -> None:
     views = approvals()
+    store.set_meta("waiting", waiting_for_person(views))
     collect(store, "approvals", approval_events(views), baseline=False)
     if slow:
         now = datetime.now(TZ)
@@ -927,8 +1047,13 @@ def poll_once(store: Store, slow: bool) -> None:
         collect(store, "followups", followup_events(views, now), baseline=False)
         collect(store, "deals", won_events())
         collect(store, "tickets", ticket_events())
-        if HANDOFF:
-            collect(store, "handoff", handoff_events())
+        if time.time() - float(store.meta("leads_read") or 0) >= LEAD_POLL:
+            events, counts = lead_plan()
+            store.set_meta("leads", json.dumps(counts))
+            if HANDOFF:
+                store.refresh_leads(events)
+                collect(store, "handoff", events)
+            store.set_meta("leads_read", time.time())
     store.set_meta("last_poll", time.time())
 
 
@@ -955,7 +1080,7 @@ def turn_loop(store: Store) -> None:
     capped = False
     while True:
         try:
-            event = store.next_turn()
+            event = store.next_turn(may_start(store))
             full = event is not None and not event["thread"] and store.turns_last_hour() >= MAX_TURNS
             if full and not capped:
                 log.warning("%s bot turns in the last hour: the rest wait", MAX_TURNS)
@@ -973,6 +1098,10 @@ def status(store: Store) -> None:
     print(f"last CRM read: {time.time() - last:.0f}s ago" if last else "CRM not read yet")
     print(f"bot turns in the last hour: {store.turns_last_hour()}/{MAX_TURNS}, handoff: {'on' if HANDOFF else 'off'}, "
           f"daily work from: {DAY_START or 'off'}")
+    waiting = int(store.meta("waiting") or 0)
+    print(f"waiting for a person: {waiting}/{MAX_WAITING}{', new cold leads are on hold' if waiting >= MAX_WAITING else ''}")
+    if leads := json.loads(store.meta("leads") or "null"):
+        print(f"leads without research: {leads['hot']} hot, {leads['fit']} fit, {leads['thin']} need details")
     cfg = mail_channel.config()
     if cfg.on:
         read = float(store.meta("mail_read") or 0)

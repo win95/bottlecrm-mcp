@@ -24,6 +24,14 @@ def reply(id="i1", direction="inbound", at="2026-12-28T02:00:00Z", by="duc.tran@
     return {"id": id, "direction": direction, "created_at": at, "logged_by_details": by and {"email": by}}
 
 
+def lead(id, **more):
+    return {
+        "id": id, "title": "X", "source": "other", "created_by": {"email": eb.BOT_EMAIL}, "status": None, "phone": "+84",
+        "email": None, "website": "https://x.vn", "industry": "ADVERTISING", "rating": "WARM", "is_sample": False,
+        "last_enquiry_at": None, **more,
+    }
+
+
 class Bridge(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -227,6 +235,106 @@ class Bridge(unittest.TestCase):
         self.store.update("morning:2026-12-28", due=0)
         self.turn((0, {"threadId": "t2", "since": 1}), (0, {"job": {}}))
         self.assertEqual(self.states(), {"2026-12-28": "done"})
+
+    # leads
+    def crm(self, leads, tasks=()):
+        """A CRM that hands out 50 rows at a time."""
+        def get(path, params):
+            o = params["offset"]
+            if path == "/api/leads/":
+                return {"open_leads": {"open_leads": leads[o:o + 50], "leads_count": len(leads)}}
+            rows = [t for t in tasks if params["search"] in t["title"]]
+            return {"tasks": rows[o:o + 50], "tasks_count": len(rows)}
+
+        self.patch(eb.server, "_get", get)
+
+    def test_grades(self):
+        for changes, want in (
+            ({}, ("fit", 2)), ({"email": "a@b.vn"}, ("fit", 4)), ({"rating": "HOT", "industry": None}, ("fit", 2)),
+            ({"website": None}, ("thin", 0)), ({"phone": None}, ("thin", 0)), ({"rating": "COLD"}, ("thin", 0)),
+            ({"source": "web form", "created_by": None, "website": None}, ("hot", 0)),
+            ({"last_enquiry_at": "2026-12-30T00:00:00Z"}, ("hot", 0)),
+            ({"source": "web form", "created_by": None, "phone": None}, ("thin", 0)),
+            ({"source": "web form"}, ("fit", 2)),  # a bot says so, that is not a customer
+            ({"source": "email"}, ("skip", 0)), ({"title": "X [demo]"}, ("skip", 0)), ({"is_sample": True}, ("skip", 0)),
+            ({"status": "in process"}, ("skip", 0)), ({"status": "assigned"}, ("fit", 2)),
+        ):
+            self.assertEqual(eb.grade(lead("a", **changes)), want, changes)
+
+    def test_plan_reads_every_lead_and_gives_each_its_next_step(self):
+        leads = [lead(f"l{n}") for n in range(120)] + [lead("thin", website=None)]
+        self.crm(leads, [{"id": f"{i}{p}", "title": f"{p} X", "lead": {"id": i}} for i, p in (
+            ("l0", "[RESEARCH]"), ("l1", "[RESEARCH]"), ("l1", "[MKT]"),
+            ("l2", "[RESEARCH]"), ("l2", "[MKT]"), ("l2", "[LIFE]"))])
+        events, counts = eb.lead_plan()
+        self.assertEqual(counts, {"hot": 0, "fit": 117, "thin": 1})
+        self.assertEqual([(e["action"], e["bot"]) for e in events[:3]],
+                         [("research", "Content"), ("mkt", eb.LIFECYCLE), ("lead", "Researcher")])
+        self.assertEqual(len(events), 119)
+        for e in events:
+            eb.prompt(e["action"], e["data"])
+
+    def pick(self, waiting=0, handoff=True):
+        self.store.set_meta("waiting", waiting)
+        with mock.patch.object(eb, "HANDOFF", handoff):
+            event = self.store.next_turn(eb.may_start(self.store))
+        return event and event["key"].split(":")[1]
+
+    def test_most_urgent_first(self):
+        for key, action, data in (
+            ("cold", "lead", {"score": 1}), ("best", "lead", {"score": 4}), ("begun", "research", {"score": 0}),
+            ("draft", "mkt", {}), ("hot", "lead", {"hot": True}), ("day", "morning", {}), ("deal", "won", {}),
+            ("fix", "rejected", {}), ("ask", "order", {}), ("answer", "reply", {}), ("answer2", "mail", {}),
+        ):
+            self.store.add(eb._event(f"k:{key}", action, "Bot", **data))
+        order = []
+        while key := self.pick():
+            order.append(key)
+            self.store.update(f"k:{key}", state="done")
+        self.assertEqual(order, ["answer", "answer2", "ask", "fix", "deal", "day", "hot", "draft", "begun", "best", "cold"])
+
+    def test_what_holds_leads_back(self):
+        self.store.add(eb._event("k:cold", "lead", "Researcher"))
+        self.assertEqual(self.pick(), "cold")
+        self.assertIsNone(self.pick(handoff=False))
+        self.assertIsNone(self.pick(waiting=eb.MAX_WAITING))
+        self.store.add(eb._event("k:draft", "mkt", eb.LIFECYCLE))
+        self.assertEqual(self.pick(waiting=eb.MAX_WAITING), "draft")  # begun, so finish it
+        for n in range(eb.MAX_TURNS - eb.RESERVED):
+            self.store.add(eb._event(f"x:{n}", "lead", "Researcher"), "done")
+            self.store.update(f"x:{n}", started=time.time())
+        self.assertIsNone(self.pick())  # the last turns of the hour are not for cold leads
+        self.store.add(eb._event("k:hot", "lead", "Researcher", hot=True))
+        self.assertEqual(self.pick(waiting=eb.MAX_WAITING), "hot")
+        self.store.add(eb._event("k:answer", "reply", eb.LIFECYCLE))
+        self.assertEqual(self.pick(waiting=eb.MAX_WAITING, handoff=False), "answer")
+
+    def test_waiting_counts_what_a_person_must_do(self):
+        views = [view(d, k) for d, k in (("pending", "deal"), ("approved", "send"), ("approved", "deal"),
+                                         ("sent", "send"), ("rejected", "send"), ("cancelled", "send"))]
+        self.assertEqual(eb.waiting_for_person(views), 2)
+
+    def test_queued_leads_follow_the_crm(self):
+        rows, tasks = [lead("a"), lead("b"), lead("old")], []
+        self.crm(rows, tasks)
+        self.patch(eb, "HANDOFF", True)
+        self.patch(eb, "approvals", lambda: [])
+        for name in ("morning_events", "reply_events", "followup_events", "won_events", "ticket_events"):
+            self.patch(eb, name, lambda *_: iter(()))
+
+        def poll():
+            self.store.set_meta("leads_read", 0)
+            eb.poll_once(self.store, slow=True)
+            return {e["key"]: json.loads(e["data"])["score"] for e in self.store._all("SELECT * FROM event WHERE state='queued'")}
+
+        self.assertEqual(poll(), {})  # what is there on the first read is only remembered
+        rows += [lead("c"), lead("d", website=None)]
+        self.assertEqual(poll(), {"lead:c": 2})
+        rows[3]["email"], rows[4]["website"] = "a@b.vn", "https://d.vn"
+        self.assertEqual(poll(), {"lead:c": 4, "lead:d": 2})
+        rows[4]["status"] = "closed"
+        tasks.append({"id": "t", "title": "[RESEARCH] C", "lead": {"id": "c"}})
+        self.assertEqual(poll(), {"task:t": 4})
 
     def test_every_prompt_fills_with_ids_only(self):
         ids = dict.fromkeys(("ticket_id", "kind", "interaction_id", "lead_id", "opportunity_id", "task_id", "short"), "ID")
