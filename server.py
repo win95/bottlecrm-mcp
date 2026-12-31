@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import json
 import os
 import re
 import unicodedata
@@ -25,6 +27,94 @@ mcp = FastMCP(
         "Prefix marketing follow-up task titles with [MKT] when useful."
     ),
 )
+
+
+# --- What a bot reads ------------------------------------------------------------
+# The CRM answers with everything its web page needs: form choices, every user, 246
+# countries. A bot pays for each of these again on every later step of its turn, so
+# tool() leaves out what says nothing about the record. Python callers of the same
+# functions, such as the event bridge, still get the whole answer.
+
+_NOTE = {"_": "empty fields are left out"}
+# At the top of an answer: the page's own needs.
+_PAGE = {
+    "users", "users_excluding_team", "users_mention", "teams", "custom_field_definitions", "accounts_list",
+    "contacts_list", "contact_obj_list", "comment_permission", "can_edit", "can_delete", "can_merge", "can_bill",
+    "scoring", "per_page",
+}
+# These are records in some answers and form choices in others.
+_CHOICES = {"crm_list_leads": {"contacts"}, "crm_list_accounts": {"contacts", "leads"}}
+# In any record.
+_INTERNAL = {
+    "org", "profile_pic", "last_login", "has_marketing_access", "has_sales_access", "kanban_order", "phone_e164",
+    "is_sample", "created_on_arrow", "stage_kind", "milestone_50_notified", "milestone_90_notified",
+    "milestone_100_notified",
+}
+# Long texts are cut in these lists; the tool named here reads one in full.
+_FULL_TEXT = {
+    "crm_list_leads": "crm_get_lead", "crm_list_kb": "crm_get_kb", "crm_list_tickets": "crm_get_ticket",
+    "crm_list_opportunities": "crm_get_opportunity", "crm_list_accounts": "crm_get_account",
+    "crm_list_projects": "crm_get_project",
+}
+_CUT = 300
+_MICROSECONDS = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.\d+(Z|[+-]\d\d:\d\d)")
+
+
+def _is_choices(value: Any) -> bool:
+    """A form's [["GB", "United Kingdom"], ...]."""
+    return isinstance(value, list) and bool(value) and all(
+        isinstance(v, (list, tuple)) and len(v) == 2 and not isinstance(v[1], (dict, list)) for v in value
+    )
+
+
+def _slim(value: Any, full: str | None = None) -> Any:
+    if isinstance(value, dict):
+        if isinstance(who := value.get("user_details"), dict):  # a member: tools take the email as well as the id
+            return {"id": value.get("id"), "name": who.get("name"), "email": who.get("email")}
+        if "users" in value and "name" in value:  # a team, with every member
+            return value["name"]
+        out = {}
+        for key, item in value.items():
+            if key in _INTERNAL:
+                continue
+            item = _slim(item, full)
+            if full and key == "description" and isinstance(item, str) and len(item) > _CUT:
+                item = f"{item[:_CUT]}… [cut, {len(item)} characters: read it with {full}]"
+            if item is not None and item != "" and item != [] and item != {}:
+                out[key] = item
+        return out
+    if isinstance(value, list):
+        return [_slim(v, full) for v in value]
+    if isinstance(value, str) and (m := _MICROSECONDS.fullmatch(value)):
+        return m[1] + m[2]
+    return value
+
+
+def _for_bot(name: str, answer: Any) -> str:
+    """A tool's answer as the bot gets it: the records, as JSON without spaces."""
+    if isinstance(answer, str):
+        return answer
+    if isinstance(answer, dict):
+        drop = _PAGE | _CHOICES.get(name, set())
+        answer = {k: v for k, v in answer.items() if k not in drop and not _is_choices(v)}
+        answer = {**_slim(answer, _FULL_TEXT.get(name)), **_NOTE}
+    else:
+        answer = _slim(answer)
+    return json.dumps(answer, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def tool():
+    """mcp.tool(), with the answer cut down to what a bot needs."""
+
+    def register(fn):
+        @functools.wraps(fn)
+        def for_bot(*args, **kwargs):
+            return _for_bot(fn.__name__, fn(*args, **kwargs))
+
+        mcp.tool()(for_bot)
+        return fn
+
+    return register
 
 
 def _client() -> httpx.Client:
@@ -485,14 +575,14 @@ def _logged_outreach(interactions: list[dict[str, Any]], approval_id: str) -> di
     return next((i for i in interactions if marker in (i.get("body") or "")), None)
 
 
-@mcp.tool()
+@tool()
 def crm_health() -> str:
     """Check BottleCRM URL + token (GET /api/leads/?limit=1)."""
     _get("/api/leads/", {"limit": 1})
     return f"ok base={BASE}"
 
 
-@mcp.tool()
+@tool()
 def crm_list_leads(
     search: str | None = None,
     status: str | None = None,
@@ -531,13 +621,13 @@ def crm_list_leads(
     }
 
 
-@mcp.tool()
+@tool()
 def crm_get_lead(lead_id: str) -> Any:
     """Get one lead by UUID/id."""
     return _get(f"/api/leads/{lead_id}/")
 
 
-@mcp.tool()
+@tool()
 def crm_update_lead(lead_id: str, fields_json: str) -> Any:
     """PATCH a lead. fields_json is a JSON object of fields to update (e.g. status, title)."""
     import json
@@ -549,7 +639,7 @@ def crm_update_lead(lead_id: str, fields_json: str) -> Any:
     return _patch(f"/api/leads/{lead_id}/", body)
 
 
-@mcp.tool()
+@tool()
 def crm_stop_contact(lead_id: str, reason: str) -> Any:
     """The customer asked for no more messages: mark the lead so that nobody writes.
 
@@ -576,7 +666,7 @@ def crm_stop_contact(lead_id: str, reason: str) -> Any:
     return {"lead_id": lead_id, "duplicate": already, "closed_tasks": closed}
 
 
-@mcp.tool()
+@tool()
 def crm_set_meeting(
     lead_id: str,
     status: str,
@@ -623,7 +713,7 @@ def crm_set_meeting(
     return {"lead_id": lead_id, "before": before.get("sql_status"), "meeting": {k: after.get(k) for k in _MEETING_FIELDS}}
 
 
-@mcp.tool()
+@tool()
 def crm_list_opportunities(
     open_only: bool | None = True,
     rotten: bool | None = None,
@@ -644,13 +734,13 @@ def crm_list_opportunities(
     return _get("/api/opportunities/", params)
 
 
-@mcp.tool()
+@tool()
 def crm_get_opportunity(opportunity_id: str) -> Any:
     """Get one opportunity (deal) by id."""
     return _get(f"/api/opportunities/{opportunity_id}/")
 
 
-@mcp.tool()
+@tool()
 def crm_list_tasks(
     status: str | None = None,
     limit: int = 20,
@@ -708,14 +798,14 @@ def crm_list_tasks(
     }
 
 
-@mcp.tool()
+@tool()
 def crm_get_task(task_id: str) -> Any:
     """Get one task by id with its full description and comments."""
     data = _get(f"/api/tasks/{task_id}/")
     return {"task": data["task_obj"], "comments": data["comments"]}
 
 
-@mcp.tool()
+@tool()
 def crm_request_approval(
     kind: str,
     title: str,
@@ -825,7 +915,7 @@ def crm_request_approval(
     return {"duplicate": False, **_approval_view(approval)}
 
 
-@mcp.tool()
+@tool()
 def crm_check_approval(ticket_id: str) -> Any:
     """Read the decision on a [DUYỆT] ticket, with the approved content.
 
@@ -847,7 +937,7 @@ def crm_check_approval(ticket_id: str) -> Any:
     return _approval_view(rows[0], ticket.get("description"))
 
 
-@mcp.tool()
+@tool()
 def crm_list_approvals(decision: str = "all", lead_id: str | None = None, limit: int = 20) -> Any:
     """List approval requests, newest first, each ticket's latest request only.
 
@@ -880,7 +970,7 @@ def crm_list_approvals(decision: str = "all", lead_id: str | None = None, limit:
     return {"counts": counts, "approvals": chosen}
 
 
-@mcp.tool()
+@tool()
 def crm_list_interactions(lead_id: str, limit: int = 20) -> Any:
     """List messages, calls and meetings logged on a lead, newest first."""
     return _get("/api/interactions/", {"lead": lead_id, "limit": _cap(limit)})
@@ -889,7 +979,7 @@ def crm_list_interactions(lead_id: str, limit: int = 20) -> Any:
 _HISTORY_OBJECTS = ("lead", "contact", "account", "deal", "ticket", "task")
 
 
-@mcp.tool()
+@tool()
 def crm_get_history(
     object: str, record_id: str, field: str | None = None, offset: int = 0
 ) -> Any:
@@ -923,7 +1013,7 @@ def crm_get_history(
     return {"history": history, "next_offset": data["next"]}
 
 
-@mcp.tool()
+@tool()
 def crm_log_outreach(
     ticket_id: str,
     sent_text: str | None = None,
@@ -988,7 +1078,7 @@ def crm_log_outreach(
     return result
 
 
-@mcp.tool()
+@tool()
 def crm_log_reply(
     lead_id: str,
     kind: str,
@@ -1023,7 +1113,7 @@ def crm_log_reply(
     return {"duplicate": False, "interaction_id": logged.get("id"), "lead_id": lead_id}
 
 
-@mcp.tool()
+@tool()
 def crm_create_task(
     title: str,
     description: str = "",
@@ -1105,7 +1195,7 @@ def crm_create_task(
     return result
 
 
-@mcp.tool()
+@tool()
 def crm_update_task(
     task_id: str,
     status: str | None = None,
@@ -1149,7 +1239,7 @@ def crm_update_task(
     return _patch(f"/api/tasks/{task_id}/", body)
 
 
-@mcp.tool()
+@tool()
 def crm_list_accounts(
     search: str | None = None,
     limit: int = 20,
@@ -1161,13 +1251,13 @@ def crm_list_accounts(
     )
 
 
-@mcp.tool()
+@tool()
 def crm_get_account(account_id: str) -> Any:
     """Get one account (often includes related contacts/opportunities)."""
     return _get(f"/api/accounts/{account_id}/")
 
 
-@mcp.tool()
+@tool()
 def crm_create_lead(
     title: str,
     first_name: str | None = None,
@@ -1368,13 +1458,13 @@ def _find_duplicate_contact(first_name: str, last_name: str, email: str, phone: 
     return None
 
 
-@mcp.tool()
+@tool()
 def crm_list_contacts(search: str = "", limit: int = 20) -> Any:
     """List contacts (people). Optional search over first/last name, email, phone."""
     return _get("/api/contacts/", {"search": search, "limit": _cap(limit)})
 
 
-@mcp.tool()
+@tool()
 def crm_create_contact(
     first_name: str,
     last_name: str = "",
@@ -1439,7 +1529,7 @@ def crm_create_contact(
     return out
 
 
-@mcp.tool()
+@tool()
 def crm_create_account(
     name: str,
     website: str = "",
@@ -1519,7 +1609,7 @@ def _opportunity_detail(oid: str) -> Any:
     return detail
 
 
-@mcp.tool()
+@tool()
 def crm_create_opportunity(
     name: str,
     account: str = "",
@@ -1571,7 +1661,7 @@ def crm_create_opportunity(
     return out
 
 
-@mcp.tool()
+@tool()
 def crm_update_opportunity(
     opportunity_id: str,
     stage: str | None = None,
@@ -1612,7 +1702,7 @@ def crm_update_opportunity(
     return out
 
 
-@mcp.tool()
+@tool()
 def crm_list_goals(limit: int = 20) -> Any:
     """List sales goals (GET /api/opportunities/goals/) with target, progress_value,
     progress_percent and status. Non-admin tokens only see goals assigned to them
@@ -1629,7 +1719,7 @@ def _kb_rows(payload: Any) -> list[dict[str, Any]]:
     return []
 
 
-@mcp.tool()
+@tool()
 def crm_list_kb(search: str = "", limit: int = 20) -> Any:
     """List Knowledge base articles (BottleCRM Solutions, GET /api/cases/solutions/).
     Optional search in title and description. Use crm_get_kb(article_id) for one article.
@@ -1637,13 +1727,13 @@ def crm_list_kb(search: str = "", limit: int = 20) -> Any:
     return _get("/api/cases/solutions/", {"search": search, "limit": _cap(limit)})
 
 
-@mcp.tool()
+@tool()
 def crm_get_kb(article_id: str) -> Any:
     """Get one Knowledge base article by id (full description/body)."""
     return _get(f"/api/cases/solutions/{article_id}/")
 
 
-@mcp.tool()
+@tool()
 def crm_create_kb(
     title: str,
     body: str,
@@ -1726,7 +1816,7 @@ def _project_status(value: str) -> str:
     return _PROJECT_STATUS[v]
 
 
-@mcp.tool()
+@tool()
 def crm_list_projects(
     search: str = "",
     status: str | None = None,
@@ -1747,13 +1837,13 @@ def crm_list_projects(
     return _get("/api/projects/", params)
 
 
-@mcp.tool()
+@tool()
 def crm_get_project(project_id: str) -> Any:
     """Get one Project by id (GET /api/projects/<id>/)."""
     return _get(f"/api/projects/{project_id}/")
 
 
-@mcp.tool()
+@tool()
 def crm_create_project(
     name: str,
     account: str,
@@ -1805,7 +1895,7 @@ def crm_create_project(
     return {"duplicate": False, "id": pid, "project": created.get("project") if isinstance(created, dict) else created}
 
 
-@mcp.tool()
+@tool()
 def crm_update_project(
     project_id: str,
     name: str | None = None,
@@ -1876,7 +1966,7 @@ def _find_ticket_by_name(name: str) -> dict[str, Any] | None:
     return None
 
 
-@mcp.tool()
+@tool()
 def crm_list_tickets(
     search: str = "",
     status: str | None = None,
@@ -1900,13 +1990,13 @@ def crm_list_tickets(
     return _get("/api/cases/", params)
 
 
-@mcp.tool()
+@tool()
 def crm_get_ticket(ticket_id: str) -> Any:
     """Get one Ticket (Case) by id (GET /api/cases/<id>/), including comments."""
     return _get(f"/api/cases/{ticket_id}/")
 
 
-@mcp.tool()
+@tool()
 def crm_create_ticket(
     name: str,
     description: str = "",
@@ -1959,7 +2049,7 @@ def crm_create_ticket(
     return {"duplicate": False, "id": tid, "ticket": created.get("cases_obj") if isinstance(created, dict) else created}
 
 
-@mcp.tool()
+@tool()
 def crm_update_ticket(
     ticket_id: str,
     name: str | None = None,
@@ -2031,7 +2121,7 @@ def _find_document_by_title(title: str) -> dict[str, Any] | None:
     return None
 
 
-@mcp.tool()
+@tool()
 def crm_list_documents(search: str = "", limit: int = 20) -> Any:
     """List Documents (GET /api/documents/). search matches the document title.
 
@@ -2041,7 +2131,7 @@ def crm_list_documents(search: str = "", limit: int = 20) -> Any:
     return _get("/api/documents/", {"title": search, "limit": _cap(limit)})
 
 
-@mcp.tool()
+@tool()
 def crm_create_document(
     title: str,
     content: str,
