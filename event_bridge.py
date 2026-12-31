@@ -95,7 +95,10 @@ ACK_AGAIN = 7 * 86400  # one "we received your mail" per customer in this time
 
 SLOW_POLL = 30  # seconds between reads of everything but approvals
 MAX_ATTEMPTS = 5
-WAIT_SLICE = 300  # seconds of one `openmausbot wait`
+WAIT_SLICE = 60  # seconds of one `openmausbot wait`
+# A running turn that shows no text and no tool for this long is stuck. Turns that
+# did answer were silent for up to 387 s (2026-12); OpenMausBot itself gives up at 900.
+SILENT_LIMIT = 480
 TURN_LIMIT = 3600  # give up on a bot turn after this long
 STALE_AFTER = 120
 
@@ -104,6 +107,10 @@ COACH = "Sales Coach"
 # Safe to start over when the turn itself failed: they only read, or ask for an
 # approval that crm_request_approval will not create twice.
 RESTARTABLE = ("morning", "followup")
+# So is any turn that only used these; a tool not listed here may have written.
+READING = re.compile(r"(read|grep|glob|list)\b|[\w-]+\.(crm_(list|get|check)_\w+|crm_health|prospect_\w+)$", re.I)
+# What OpenMausBot itself writes between the bot's tools.
+STATUS_LINE = re.compile(r"(notice|error|stopped):")
 OWNER = {
     "send": LIFECYCLE, "deal": LIFECYCLE,
     "support_reply": DELIVERY, "handover": DELIVERY, "kb": DELIVERY, "other": DELIVERY,
@@ -1052,7 +1059,7 @@ def omb(*args: str, timeout: float = 60) -> tuple[int, dict[str, Any]]:
         answer = json.loads(done.stdout)
     except ValueError:
         raise RuntimeError(f"openmausbot {args[0]} exit {done.returncode}: {done.stderr.strip()[-300:]}") from None
-    if "threadId" not in answer and "job" not in answer:
+    if not answer.keys() & {"threadId", "taskId", "job"}:
         # Not about a conversation at all: server down, token refused, unknown bot.
         raise RuntimeError(f"openmausbot {args[0]} exit {done.returncode}: {answer.get('error')}")
     return done.returncode, answer
@@ -1061,6 +1068,33 @@ def omb(*args: str, timeout: float = 60) -> tuple[int, dict[str, Any]]:
 def last_reply(answer: dict[str, Any]) -> str:
     texts = [m["text"] for m in answer.get("messages", []) if m.get("role") == "bot" and m.get("kind") == "text"]
     return texts[-1].strip() if texts else ""
+
+
+def tools_used(answer: dict[str, Any]) -> list[str]:
+    names = [(m.get("tool") or {}).get("name", "") for m in answer.get("messages", []) if m.get("kind") == "activity"]
+    return [n for n in names if not STATUS_LINE.match(n)]
+
+
+def was_stopped(answer: dict[str, Any]) -> bool:
+    return any((m.get("tool") or {}).get("name", "").startswith("stopped:") for m in answer.get("messages", []))
+
+
+def wrote_nothing(answer: dict[str, Any]) -> bool:
+    """Sure that the turn changed nothing, so that it can be started again."""
+    return "messages" in answer and not answer.get("hasMore") and all(READING.match(n) for n in tools_used(answer))
+
+
+def last_sign(answer: dict[str, Any], before: float) -> float:
+    """When the bot last showed that it is working (server clock, ms). Waiting for
+    its place in the queue, or for another bot, is not silence."""
+    job = answer.get("job") or {}
+    if job.get("state") != "running":
+        return job.get("now", before)
+    seen = [
+        m["at"] for m in answer.get("messages", [])
+        if m.get("role") == "bot" and "at" in m and not STATUS_LINE.match((m.get("tool") or {}).get("name", ""))
+    ]
+    return max([before, *seen])
 
 
 def prompt(action: str, data: dict[str, Any]) -> str:
@@ -1090,12 +1124,17 @@ def run_turn(store: Store, event: dict[str, Any]) -> None:
             store.update(key, state="running", thread=event["thread"], since=event["since"], started=started)
             log.info("%s working on %s (thread %s)", bot, key, event["thread"])
             report(data, f"{bot} đã nhận và đang xử lý.", mention=False)
-        code = 4
+        code, sign, stuck = 4, event["since"], False
         while code == 4 and time.time() - event["started"] < TURN_LIMIT:
             code, answer = omb(
                 "wait", "--thread", event["thread"], "--since", str(event["since"]),
                 "--timeout", f"{WAIT_SLICE}s", timeout=WAIT_SLICE + 60,
             )
+            sign = last_sign(answer, sign)
+            if code == 4 and (answer.get("job") or {}).get("now", 0) - sign > SILENT_LIMIT * 1000:
+                log.warning("%s is stuck on %s: silent for over %ss, stopping it", bot, key, SILENT_LIMIT)
+                omb("interrupt", "--thread", event["thread"])
+                stuck = True
     except Exception as exc:
         if not event["thread"]:
             retry(store, event, data, exc)
@@ -1112,10 +1151,13 @@ def run_turn(store: Store, event: dict[str, Any]) -> None:
         report(data, f"{bot} đã xử lý xong:\n{reply[:1500]}")
         if event["action"] == "order":
             answer_order(store, event, data, reply or "Đã làm xong nhưng không có câu trả lời.")
-    elif code == 1 and event["action"] in RESTARTABLE:
-        retry(store, event, data, RuntimeError(f"turn failed: {reply[:300]}"))
+    elif code == 1 and (stuck or not was_stopped(answer)) and (
+        event["action"] in RESTARTABLE or wrote_nothing(answer)
+    ):
+        retry(store, event, data, RuntimeError(f"turn {'was stuck' if stuck else 'failed'}: {reply[:300]}"))
     else:
-        why = {3: "đang chờ người trả lời", 4: "chạy quá lâu"}.get(code, "gặp lỗi")
+        why = {3: "đang chờ người trả lời", 4: "chạy quá lâu"}.get(
+            code, "bị treo khi đang làm dở" if stuck else "bị người dừng" if was_stopped(answer) else "gặp lỗi")
         store.update(key, state="needs_human" if code == 3 else "failed", result=f"exit {code}: {reply[:1500]}")
         report(data, f"{bot} {why}, cần mở OpenMausBot kiểm tra (http://localhost:8799).")
         if event["action"] == "order":

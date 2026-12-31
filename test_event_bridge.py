@@ -149,6 +149,73 @@ class Bridge(unittest.TestCase):
             self.assertEqual(self.store.recent(1)[0]["state"], state)
             self.assertIn("@duc.tran", self.notes[-1][1]["comment"])
 
+    # a turn that hangs: `now` is the server clock, in ms like `since`
+    START = (0, {"threadId": "t", "since": 0})
+
+    @staticmethod
+    def said(name, at):
+        return {"role": "bot", "kind": "activity", "at": at, "tool": {"name": name}}
+
+    @staticmethod
+    def after(seconds, *messages, state="running"):
+        return 4, {"job": {"state": state, "now": seconds * 1000}, "messages": list(messages)}
+
+    def hang(self, *tools, action=None):
+        """A turn that used these tools, then went silent and was stopped."""
+        self.store.add(eb._event("morning:2026-12-28", "morning", eb.COACH)) if action else self.read(view("rejected"))
+        notice = self.said("notice: Grok Build is waiting on its model", 60_000)
+        used = [self.said(t, 1000) for t in tools]
+        return self.turn(
+            self.START, self.after(60, *used, notice), self.after(eb.SILENT_LIMIT + 2, *used, notice), (0, {"taskId": "t"}),
+            (1, {"job": {}, "messages": [*used, notice, self.said("stopped: You stopped this.", 1)]}),
+        )
+
+    def test_stuck_turn_is_stopped_and_starts_over(self):
+        omb = self.hang("bottlecrm-lifecycle.crm_get_lead", "read /data/x/SKILL.md")
+        self.assertEqual([c.args[0] for c in omb.call_args_list], ["run", "wait", "wait", "interrupt", "wait"])
+        self.assertEqual(self.states(), {"rejected": "queued"})
+        self.assertIsNone(self.store.recent(1)[0]["thread"])
+
+    def test_stuck_turn_that_may_have_written_goes_to_a_person(self):
+        self.hang("bottlecrm-lifecycle.crm_get_lead", "bottlecrm-lifecycle.crm_create_task")
+        self.assertEqual(self.states(), {"rejected": "failed"})
+        self.assertIn("bị treo khi đang làm dở", self.notes[-1][1]["comment"])
+
+    def test_stuck_morning_report_starts_over_whatever_it_did(self):
+        self.hang("bottlecrm-coach.crm_create_task", action="morning")
+        self.assertEqual(self.states(), {"2026-12-28": "queued"})
+
+    def test_slow_queued_and_working_turns_are_not_stopped(self):
+        limit, tool = eb.SILENT_LIMIT, "bottlecrm.crm_get_lead"
+        for waits in (
+            [self.after(limit - 1)],
+            [self.after(limit * 2, state="queued"), self.after(limit * 3 - 1)],
+            [self.after(limit * 2, self.said(tool, limit * 1000 + 1)), self.after(limit * 2, self.said(tool, limit * 1500))],
+        ):
+            self.read(view("rejected", approval=str(uuid.uuid4())))
+            omb = self.turn(self.START, *waits, (0, {"job": {}}))
+            self.assertNotIn("interrupt", [c.args[0] for c in omb.call_args_list])
+
+    def test_failed_turn_starts_over_only_if_it_wrote_nothing(self):
+        lost = self.said("error: Network request failed (session/prompt)", 1)
+        for messages, more, state in (
+            ([lost], False, "queued"),
+            ([lost], True, "failed"),  # older messages not shown
+            ([self.said("Bash", 1), lost], False, "failed"),
+            ([self.said("stopped: You stopped this.", 1)], False, "failed"),  # a person pressed Stop
+        ):
+            self.read(view("rejected", approval=str(uuid.uuid4())))
+            self.turn(self.START, (1, {"job": {}, "messages": messages, "hasMore": more}))
+            self.assertEqual(self.store.recent(1)[0]["state"], state)
+
+    def test_only_known_reading_tools_count_as_reading(self):
+        for name, reading in {
+            "bottlecrm.crm_list_leads": True, "prospector.prospect_read_website": True, "read /data/a b.md": True,
+            "bottlecrm.crm_check_approval": True, "bottlecrm.crm_update_task": False, "bottlecrm.crm_log_outreach": False,
+            "Bash": False, "readiness": False, "x.crm_get_lead; crm_update_task": False,
+        }.items():
+            self.assertEqual(bool(eb.READING.match(name)), reading, name)
+
     def test_bot_server_down_at_start_is_retried(self):
         self.read(view("rejected"))
         self.turn(RuntimeError("down"))
