@@ -144,6 +144,7 @@ class Mail:
     verified: bool
     automatic: bool
     attachments: list[str]
+    bounced: tuple[str, str] | None = None  # who a mail of ours did not reach, and the status code
 
 
 def parse(raw: bytes, verifier: str = GMAIL[2]) -> Mail:
@@ -163,7 +164,27 @@ def parse(raw: bytes, verifier: str = GMAIL[2]) -> Mail:
         automatic=_automatic(msg, sender),
         attachments=[str(p.get_filename())[:80] for p in msg.iter_attachments() if p.get_filename()][:10]
         if msg.is_multipart() else [],
+        bounced=_bounced(msg, verifier),
     )
+
+
+def _bounced(msg: EmailMessage, verifier: str) -> tuple[str, str] | None:
+    """(recipient, status) of a final delivery failure that our own mail server reports.
+
+    Some hosts do not say which mail it was, only to whom. Anybody can write such a
+    report, so it counts only when it never came from outside: "none" was checked."""
+    verdicts = msg.get_all("Authentication-Results", [])
+    if not verdicts or not verifier or "".join(str(verdicts[0]).split()).lower() != f"{verifier};none":
+        return None
+    for part in msg.walk():
+        if part.get_content_type() != "message/delivery-status":
+            continue
+        for block in part.get_payload():
+            to = str(block.get("Final-Recipient", "")).rpartition(";")[2].strip().lower()
+            if str(block.get("Action", "")).strip().lower() == "failed" and is_address(to):
+                status = re.match(r"\s*(\d\.\d{1,3}\.\d{1,3})", str(block.get("Status", "")))
+                return to, status[1] if status else ""
+    return None
 
 
 def _verified(msg: EmailMessage, sender: str, verifier: str) -> bool:
@@ -204,7 +225,9 @@ def _automatic(msg: EmailMessage, sender: str) -> bool:
         or str(msg.get("Precedence", "")).strip().lower() in ("bulk", "junk", "list", "auto_reply")
         or any(msg.get(h) for h in ("List-Id", "List-Unsubscribe", "X-Autoreply", "X-Failed-Recipients"))
         or str(msg.get("Return-Path", "x")).strip() == "<>"
-        or bool(re.match(r"(mailer-daemon|postmaster|no-?reply|do-?not-?reply|notifications?)@", sender))
+        or bool(re.match(r"(mailer-daemon|postmaster|notifications?|(no-?reply|do-?not-?reply)([-+._][^@]*)?)@", sender))
+        # The subject that RFC 7489 gives to DMARC reports, which carry no other mark.
+        or bool(re.search(r"(?i)\breport domain:.*\bsubmitter:", str(msg.get("Subject", ""))))
     )
 
 

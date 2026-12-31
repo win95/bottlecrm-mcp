@@ -399,6 +399,10 @@ class Store:
         rows = self._all(f"SELECT * FROM mail_out WHERE message_id IN ({marks}) ORDER BY at DESC LIMIT 1", *message_ids)
         return rows[0] if rows else None
 
+    def last_mail_to(self, address: str) -> dict[str, Any] | None:
+        rows = self._all("SELECT * FROM mail_out WHERE recipient=? COLLATE NOCASE ORDER BY at DESC LIMIT 1", address)
+        return rows[0] if rows else None
+
     def lead_written_to(self, address: str) -> str | None:
         rows = self._all("SELECT lead FROM mail_out WHERE recipient=? AND lead IS NOT NULL ORDER BY at DESC LIMIT 1", address)
         return rows[0]["lead"] if rows else None
@@ -905,7 +909,8 @@ def tell(store: Store, key: str, subject: str, text: str) -> None:
     for to in cfg.notify:
         store.add(_event(
             f"notice:{key}:{to}", "notice", None, to=to, subject=f"[CRM] {' '.join(subject.split())}"[:150], reply_to=None,
-            text=f"{text[:3000]}\n\n--\nDuyệt trong CRM: {APPROVALS_URL}\nTrả lời thư này không được tính là duyệt.",
+            text=f"{text[:3000]}\n\n--\nDuyệt trong CRM: {APPROVALS_URL}\nTrả lời thư này không được tính là duyệt. "
+                 "Muốn giao việc thì ghi tên bot ở đầu thư.",
         ))
 
 
@@ -921,13 +926,19 @@ def answer_order(store: Store, order: dict[str, Any], data: dict[str, Any], text
     ))
 
 
-def route(text: str) -> str | None:
-    """The bot for an order: the one it names in its first words, else by what it asks."""
+def named_bot(text: str) -> str | None:
+    """The bot that a text names in its first words."""
     text = text.lower()
     first = {name: text.find(name.lower()) for name in BOTS}
     named = [name for name, at in first.items() if 0 <= at < 80 and re.match(r"\W*(\w+\W+){0,3}$", text[:at])]
-    if named:
-        return min(named, key=first.__getitem__)
+    return min(named, key=first.__getitem__) if named else None
+
+
+def route(text: str) -> str | None:
+    """The bot for an order: the one it names in its first words, else by what it asks."""
+    if bot := named_bot(text):
+        return bot
+    text = text.lower()
     return next((bot for bot, words in ROUTES if re.search(words, text, re.DOTALL)), None)
 
 
@@ -946,6 +957,12 @@ def take_order(store: Store, key: str, mail: mail_channel.Mail) -> str:
                 f"Yêu cầu: {json.loads(asked['data'])['order'][:1000]}\nKết quả: {told['text'][:2000]}\n--- HẾT ---\n"
             )
             bot = route(words) or asked["bot"]
+    if not before and answers_us(mail):
+        # "OK, thanks" under a notice or a test mail, whose subject holds words that
+        # ROUTES knows. Only a bot's name makes it an order.
+        bot = named_bot(words)
+        if not bot:
+            return "answer to a mail of ours, no bot named: nothing to do"
     order = _event(f"order:{key}", "order", bot, **data, before=before)
     if bot:
         store.add(order)
@@ -953,6 +970,34 @@ def take_order(store: Store, key: str, mail: mail_channel.Mail) -> str:
     store.add(order, "done")
     answer_order(store, order, data, HELP)
     return "order for nobody: asked which bot"
+
+
+def answers_us(mail: mail_channel.Mail) -> bool:
+    """A reply, not a forward, to something this mailbox sent, also by hand."""
+    domain = mail_channel.config().address.rpartition("@")[2]
+    return not re.match(r"(?i)\s*(fwd?|tr)\s*:", mail.subject) and any(
+        ref.lower().endswith(f"@{domain}>") for ref in mail.references)
+
+
+def take_bounce(store: Store, to: str, status: str) -> str:
+    """Our mail server could not deliver to `to`: tell a person where they will see it."""
+    mail = store.last_mail_to(to)
+    if not mail:
+        return f"bounce from {to}, which we did not write to"
+    why = {"5.1": "địa chỉ không tồn tại hoặc không nhận thư", "5.2": "hộp thư đầy hoặc bị khóa",
+           "5.7": "máy chủ người nhận từ chối, thường do SPF/DKIM/DMARC của tên miền gửi"}.get(status[:3], "không rõ lý do")
+    why = f"{why}{f' (mã {status})' if status else ''}"
+    if mail["ticket"]:
+        report({"ticket_id": mail["ticket"]}, f"Email gửi tới {to} bị trả lại: {why}. Chưa tính là khách đã nhận.")
+    elif not mail["customer"] and time.time() - float(store.meta(f"bounce:{to}") or 0) > 86400:
+        # A mail about it would bounce as well, so it goes into the CRM, once a day.
+        server.crm_create_task(
+            title=f"[HUMAN] Thư của hệ thống không tới được {to}", priority="High",
+            description=f"Thư bị trả lại: {why}.\nNgười này đang không nhận được thư báo và kết quả công việc. "
+                        "Xem các yêu cầu chờ duyệt ngay trong CRM cho tới khi sửa xong.",
+        )
+        store.set_meta(f"bounce:{to}", time.time())
+    return f"BOUNCE of {mail['key']}: {status or 'no status'}"
 
 
 def take_customer_mail(store: Store, cfg: mail_channel.Config, key: str, mail: mail_channel.Mail, lead: str | None) -> str:
@@ -1030,6 +1075,8 @@ def take_mail(store: Store, cfg: mail_channel.Config, key: str, mail: mail_chann
         if ours and ours["ticket"] and mail.sender.startswith(("mailer-daemon@", "postmaster@")):
             report({"ticket_id": ours["ticket"]}, f"Email gửi tới {ours['recipient']} bị trả lại. Kiểm tra địa chỉ, chưa tính là khách đã nhận.")
             result = f"bounce of {ours['key']}"
+        elif mail.bounced:
+            result = take_bounce(store, *mail.bounced)
         else:
             result = "automatic mail, ignored"
     elif staff and not mail.verified:

@@ -36,6 +36,17 @@ def raw(sender=BOSS, subject="Yêu cầu", text="Tìm 5 agency ở Hà Nội", a
     return "\r\n".join([*lines, f"Content-Type: text/{kind}; charset=utf-8", "", text]).encode()
 
 
+def returned(to=BOSS, status="5.7.26", auth="mx.google.com; none", action="failed"):
+    """A bounce as OxMail writes it: it names the recipient, never the mail."""
+    return "\r\n".join([
+        f"Authentication-Results: {auth}", f"From: Mail Delivery System <mailer-daemon@{BOX.split('@')[1]}>", f"To: {BOX}",
+        "Subject: Delivery Status Notification (Failure)", "Auto-Submitted: auto-generated", "Message-ID: <dsn@x>",
+        "MIME-Version: 1.0", 'Content-Type: multipart/report; report-type="delivery-status"; boundary="b"', "",
+        "--b", "Content-Type: text/plain", "", "failed", "--b", "Content-Type: message/delivery-status", "",
+        "Reporting-MTA: dns; x", "", f"Final-Recipient: rfc822; {to}", f"Action: {action}", f"Status: {status}",
+        "Diagnostic-Code: smtp; 550 blocked", "", "--b--", ""]).encode()
+
+
 class Reading(unittest.TestCase):
     def test_who_is_verified(self):
         forged = "mx.google.com; dmarc=pass header.from=company.vn"
@@ -91,7 +102,19 @@ class Reading(unittest.TestCase):
         self.assertFalse(mc.parse(raw(Auto_Submitted="no")).automatic)
         for more in ({"Auto_Submitted": "auto-replied"}, {"List_Unsubscribe": "<x>"}, {"Precedence": "bulk"}, {"Return_Path": "<>"}):
             self.assertTrue(mc.parse(raw(**more)).automatic, more)
-        self.assertTrue(mc.parse(raw("no-reply@shop.vn")).automatic)
+        for sender in ("no-reply@shop.vn", "noreply-dmarc-support@google.com", "do-not-reply@x.vn"):
+            self.assertTrue(mc.parse(raw(sender)).automatic, sender)
+        self.assertTrue(mc.parse(raw("dmarcreport@microsoft.com", subject="[Preview] Report Domain: a.vn Submitter: b.com Report-ID: 1")).automatic)
+        for sender in ("noreplyson@x.vn", "lan@noreply.vn"):
+            self.assertFalse(mc.parse(raw(sender)).automatic, sender)
+
+    def test_who_a_mail_did_not_reach(self):
+        self.assertEqual(mc.parse(returned()).bounced, (BOSS, "5.7.26"))
+        self.assertEqual(mc.parse(returned(status="x")).bounced, (BOSS, ""))
+        self.assertIsNone(mc.parse(returned(action="delayed")).bounced)
+        for auth in ("mx.google.com; spf=none", "evil.com; none", "mx.google.com; none; spf=fail"):  # written outside
+            self.assertIsNone(mc.parse(returned(auth=auth)).bounced, auth)
+        self.assertIsNone(mc.parse(raw()).bounced)
 
     def test_text(self):
         page = "<html><style>p{}</style><p>Xin ch&agrave;o</p><p>Báo giá<br>nhé</p></html>"
@@ -436,6 +459,27 @@ class Flow(unittest.TestCase):
         eb.run_direct(self.store)
         self.assertIn("ghi tên bot", self.sent[0].get_content())
 
+    def test_thanks_for_a_notice_is_no_order(self):
+        self.cfg = mc.Config("live", BOX, "pw", "", "Công ty A", frozenset({BOSS}), 20, POSTAL, notify=(BOSS,))
+        self.take(sender=CUSTOMER, subject="Hỏi giá", text="Cho mình xin báo giá nhé")
+        eb.run_direct(self.store)
+        notice = next(m for m in self.sent if m["To"] == BOSS)
+        self.assertIn("soạn", notice["Subject"])  # a word that ROUTES gives to Content
+        before = len(self.store.recent(50))
+        by_hand = f"<test@{BOX.split('@')[1]}>"  # a test mail that is not in the store
+        for n, (ref, text) in enumerate(((str(notice["Message-ID"]), "ok, tôi đã trả lời khách rồi"), (by_hand, "Đã nhận"))):
+            self.assertIn("nothing to do", self.take(10 + n, subject=f"Re: {notice['Subject']}", text=text, In_Reply_To=ref))
+        self.assertEqual(len(self.store.recent(50)), before)
+        self.assertEqual(self.take(12, subject="Re: x", text="Content: soạn thư", In_Reply_To=by_hand), "order for Content")
+        self.assertEqual(self.take(13, subject="Fwd: x", text="Tìm 5 agency", In_Reply_To=by_hand), "order for Prospector")
+        self.assertEqual(self.take(14, subject="Re: x", text="Tìm 5 agency", In_Reply_To="<a@else.vn>"), "order for Prospector")
+
+    def test_help_can_be_answered_without_a_name(self):
+        self.take(subject="Hi", text="Alo alo")
+        eb.run_direct(self.store)
+        ref = str(self.sent[0]["Message-ID"])
+        self.assertEqual(self.take(2, subject="Re: Hi", text="Tìm 5 agency ở Hà Nội", In_Reply_To=ref), "order for Prospector")
+
     def test_routes(self):
         for text, bot in (
             ("Prospector: báo cáo chiến lược", "Prospector"), ("Nhờ Sales Coach soạn báo cáo", eb.COACH),
@@ -587,6 +631,28 @@ class Flow(unittest.TestCase):
         self.assertEqual(self.logged, [])
         self.take(2, sender="mailer-daemon@googlemail.com", In_Reply_To=str(self.sent[0]["Message-ID"]))
         self.assertIn("bị trả lại", self.notes[-1])
+
+    def test_bounce_that_names_only_the_recipient(self):
+        def back(n, **more):
+            return eb.take_mail(self.store, self.cfg, f"1-{n}", mc.parse(returned(**more)))
+
+        task = mock.Mock()
+        with mock.patch.object(eb.server, "crm_create_task", task):
+            self.assertIn("did not write to", back(1))
+            self.approve()
+            self.assertIn("BOUNCE of approval:", back(2, to=CUSTOMER, status="5.1.1"))
+            self.assertIn("địa chỉ không tồn tại", self.notes[-1])
+            task.assert_not_called()
+            self.take(3, subject="Hi", text="Alo alo")  # the answer to the boss comes back
+            eb.run_direct(self.store)
+            sent = len(self.sent)
+            for n in (4, 5):
+                self.assertIn("BOUNCE of answer:", back(n))
+            eb.run_direct(self.store)
+        task.assert_called_once()  # a day, and no mail about a mail that failed
+        self.assertTrue(task.call_args.kwargs["title"].startswith("[HUMAN]"))
+        self.assertIn("SPF/DKIM", task.call_args.kwargs["description"])
+        self.assertEqual(len(self.sent), sent)
 
     # the mailbox
     def test_mailbox_position(self):
