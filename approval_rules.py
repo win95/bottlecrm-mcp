@@ -19,7 +19,7 @@ from typing import Any
 import mail_channel
 import server
 
-VERSION = "bản 4"
+VERSION = "bản 5"
 STEP, ANSWER = "step", "answer"
 APPROVE, RETURN, PERSON = "approve", "return", "person"
 SAYS = {APPROVE: "DUYỆT", RETURN: "TRẢ LẠI để sửa", PERSON: "CHUYỂN NGƯỜI"}
@@ -346,7 +346,7 @@ def check(case: CaseFile) -> tuple[str, list[Finding]]:
         give_back("C8", f"số tiền hoặc tỷ lệ không có trong hồ sơ {case.client['name']}: {', '.join(wrong[:4])}")
     if kind == STEP and here:
         give_back("C8", f"tin chào không nêu giá hay tỷ lệ: {', '.join(list(here.values())[:4])}")
-    if here and not re.search(r"tham khảo|ước tính|dự kiến|indicative|estimate|approximate", content, re.I):
+    if any(unit != "%" for *_, unit in here) and not re.search(r"tham khảo|ước tính|dự kiến|indicative|estimate|approximate", content, re.I):
         give_back("C8", "có nêu giá mà chưa nói đây là mức tham khảo")
     if hit := _SPELLED.search(content):
         give_back("C8", f"số tiền viết bằng chữ, không đối chiếu được: \"{hit[0]}\"")
@@ -398,11 +398,11 @@ def check(case: CaseFile) -> tuple[str, list[Finding]]:
 
 
 def conclude(case: CaseFile, found: list[Finding]) -> str:
-    """A person before a return, except that a draft for a cold lead is mended
-    before a person has to look at it."""
+    """A person before a return, except that a draft for a cold lead, whose contact
+    often has no name yet, is mended before a person has to look at it."""
     stops = {f.rule for f in found if f.outcome == PERSON}
     returns = any(f.outcome == RETURN for f in found)
-    if returns and stops <= {"C0"}:
+    if returns and stops <= {"C0", "C6"}:
         if case.returned < MAX_RETURNS:
             return RETURN
         found.append(Finding("C20", PERSON, f"đã trả lại {case.returned} lần, vẫn chưa đạt"))

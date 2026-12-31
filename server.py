@@ -105,7 +105,9 @@ def _for_bot(name: str, answer: Any) -> str:
 
 
 def tool():
-    """mcp.tool(), with the answer cut down to what a bot needs."""
+    """mcp.tool(), with the answer cut down to what a bot needs. A wrong argument
+    name is an error: the SDK would drop it without a word, and a task made with
+    "lead_id" instead of "lead" then hangs on no lead."""
 
     def register(fn):
         @functools.wraps(fn)
@@ -113,6 +115,9 @@ def tool():
             return _for_bot(fn.__name__, fn(*args, **kwargs))
 
         mcp.tool()(for_bot)
+        arguments = mcp._tool_manager.get_tool(fn.__name__).fn_metadata.arg_model
+        arguments.model_config["extra"] = "forbid"
+        arguments.model_rebuild(force=True)
         return fn
 
     return register
@@ -1199,6 +1204,7 @@ def crm_create_task(
     opportunity: str | None = None,
     lead: str | None = None,
     extra_json: str | dict[str, Any] | None = None,
+    lead_id: str | None = None,
 ) -> Any:
     """Create a task. Use title prefix [MKT] or [COACH] when useful.
 
@@ -1217,7 +1223,7 @@ def crm_create_task(
         "delivery", "support", "delivery-agent@sell-ai.store". Human aliases for assigned_to: "Duc Tran", "duc",
         "admin@sell-ai.store", "human", "owner", "approver".
     account / opportunity / lead: UUID of the parent record. BottleCRM links a
-        task to at most ONE parent, so pass only one of them.
+        task to at most ONE parent, so pass only one of them. lead_id is the same as lead.
     extra_json: optional JSON object merged into the body (assignee, links, etc.).
     Field names vary by BottleCRM version — check /schema/ if create returns 400.
 
@@ -1235,7 +1241,7 @@ def crm_create_task(
     }
     if due_date:
         body["due_date"] = due_date
-    for key, value in (("account", account), ("opportunity", opportunity), ("lead", lead)):
+    for key, value in (("account", account), ("opportunity", opportunity), ("lead", lead or lead_id)):
         if value:
             body[key] = value
     if extra_json:
@@ -1255,6 +1261,9 @@ def crm_create_task(
         raise ValueError(
             "A BottleCRM task links to at most one parent; pass only one of " + ", ".join(parents)
         )
+    if not parents and str(body["title"]).strip().upper().startswith(("[RESEARCH]", "[MKT]", "[LIFE]")):
+        notes.append("NOT linked to any lead: the next step will not start. If it is about one lead, "
+                     "link it now with crm_update_task")
     if str(body["title"]).strip().upper().startswith("[APPROVE]"):
         raise ValueError("Refused: ask for approval with crm_request_approval, not with a task")
     result = _post("/api/tasks/", body)

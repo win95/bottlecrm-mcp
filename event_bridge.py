@@ -906,7 +906,7 @@ def try_rules(store: Store, view: dict[str, Any]) -> None:
     store.add(_event(
         f"judge:{view['approval_id']}", "judge", STRATEGY, ticket_id=view["ticket_id"], approval_id=view["approval_id"],
         lead_id=view["lead_id"], questions=rules.questions(kind),
-        tasks=", crm_list_tasks (lead_id) rồi crm_get_task cho [RESEARCH]" if kind == rules.STEP else "",
+        tasks=", crm_list_tasks (lead) rồi crm_get_task cho [RESEARCH]" if kind == rules.STEP else "",
     ))
 
 

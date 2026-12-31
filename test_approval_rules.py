@@ -84,6 +84,8 @@ class Layer1(unittest.TestCase):
     def test_good_ones_pass(self):
         self.verdict(case(), rules.APPROVE)
         self.verdict(step(), rules.APPROVE)
+        self.verdict(case(view=view(content="Chào anh/chị,\n\nBên em có tùy chọn hoa hồng 3–5% ở gói Growth, anh/chị có thể không chọn. "
+                                    "Anh/chị đang muốn tìm khách ở đâu ạ?" + SIGN)), rules.APPROVE)  # a figure that is no price
         english = ("Hello,\n\nThank you for asking. Our Pilot runs for 60 days, with setup from VND 5–8 million; this is indicative and the "
                    "quote depends on your market.\n\nWhich market do you want to reach?\n\nBest regards,\nSell AI team")
         self.verdict(case(view=view(content=english), history=[inbound("Hello, what is your price? Thank you")]), rules.APPROVE)
@@ -141,6 +143,8 @@ class Layer1(unittest.TestCase):
             (step(lead={**base.lead, "marketing_consent": ""}), rules.PERSON, "C0"),
             # A cold lead's draft is mended first, then a person sees it.
             (step(content=HELLO.replace("anh Minh", "anh"), lead={**base.lead, "marketing_consent": ""}), rules.RETURN, "C0", "C7"),
+            (step(content="Tiêu đề: Khách mới\n\n" + HELLO.replace("Chào anh Minh", "Chào anh/chị"),
+                  lead={**base.lead, "marketing_consent": "", "first_name": None}), rules.RETURN, "C0", "C6", "C9"),
             (step(content=HELLO.replace("12 chi nhánh", "15 chi nhánh")), rules.RETURN, "C8"),
             (step(content=HELLO.replace("Anh đang", "Giá tham khảo từ 5–8 triệu đồng. Anh đang")), rules.RETURN, "C8"),
             (step(content=HELLO.replace("không muốn nhận tin nữa", "cần")), rules.RETURN, "C14"),

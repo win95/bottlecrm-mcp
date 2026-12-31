@@ -1,3 +1,4 @@
+import uuid
 import ast
 import asyncio
 import json
@@ -40,6 +41,17 @@ MEMBER = {"id": "p1", "role": "USER", "user_details": {"email": "a@x.vn", "name"
 
 
 class Wiring(unittest.TestCase):
+    def test_a_wrong_argument_name_is_an_error(self):
+        sent = {}
+        call = lambda **a: asyncio.run(server.mcp.call_tool("crm_create_task", {"title": "[MKT] x", "assigned_to": str(uuid.uuid4()), **a}))
+        with mock.patch.object(server, "_post", lambda _p, b: (sent.update(b), {})[1]), \
+                mock.patch.object(server, "_find_created_task", lambda _t: None):
+            with self.assertRaises(Exception):
+                call(leadid="L")
+            self.assertEqual(sent, {})
+            call(lead_id="L")
+        self.assertEqual(sent["lead"], "L")
+
     def test_no_function_is_defined_twice(self):
         """A second "def _client" once replaced the one that opens the connection."""
         for module in ("server.py", "event_bridge.py", "mail_channel.py"):

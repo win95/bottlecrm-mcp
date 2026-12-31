@@ -388,7 +388,8 @@ def next_open(where: tuple[str, ...], now: datetime) -> datetime:
 
 # "[Tên người gửi]", "{{name}}": a draft nobody finished. [QC] and [AD] are the
 # labels the law asks for on advertising.
-_BLANK = re.compile(r"\[(?!(?:QC|AD|DEMO)\])[^\]\[\n]{2,60}\](?!\()|\{\{|cần bổ sung|chờ duyệt trước khi gửi", re.IGNORECASE)
+_BLANK = re.compile(r"\[(?!(?:QC|AD|DEMO)\])[^\]\[\n]{2,60}\](?!\()|\{\{|cần bổ sung|chờ duyệt trước khi gửi"
+                    r"|\A\W*(tiêu đề|subject|nội dung|kênh|người nhận)\W*:", re.IGNORECASE)
 
 
 def check(cfg: Config, to: str, text: str, notice: bool = False) -> None:
