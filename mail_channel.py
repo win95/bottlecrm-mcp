@@ -25,10 +25,12 @@ import re
 import smtplib
 import ssl
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from email import message_from_bytes, policy
 from email.headerregistry import Address
 from email.message import EmailMessage
 from email.utils import getaddresses, make_msgid
+from zoneinfo import ZoneInfo
 
 SETTINGS = os.environ.get("MAIL_SETTINGS", "/run/secrets/agent-mail/gmail.env")
 IMAP_HOST, SMTP_HOST = "imap.gmail.com", "smtp.gmail.com"
@@ -47,7 +49,11 @@ class Unsure(Exception):
 
 
 class Later(Exception):
-    """Not now, but the same mail may go out later."""
+    """Not now, but the same mail may go out later: at `at`, else in an hour."""
+
+    def __init__(self, why: str, at: float | None = None) -> None:
+        super().__init__(why)
+        self.at = at
 
 
 @dataclass(frozen=True)
@@ -59,6 +65,7 @@ class Config:
     company: str
     allowed: frozenset[str]
     per_day: int
+    postal: str = ""  # the sender's postal address, which US law wants in every mail
 
     @property
     def on(self) -> bool:
@@ -90,7 +97,7 @@ def config(path: str | None = None) -> Config:
     return Config(
         mode, address, password, values.get("MAIL_FROM_NAME", ""), values.get("MAIL_COMPANY", ""),
         frozenset(a for a in allowed if is_address(a) and a != address),
-        int(per_day) if per_day.isdigit() else 20,
+        int(per_day) if per_day.isdigit() else 20, values.get("MAIL_POSTAL_ADDRESS", ""),
     )
 
 
@@ -209,7 +216,9 @@ def new_words(text: str) -> str:
 
 
 _OPT_OUT = re.compile(
-    r"\b(unsubscribe|opt[ -]?out|stop (emailing|contacting)|do not (contact|email)"
+    r"\b(unsubscribe|opt[ -]?out|stop (emailing|contacting|sending|writing)|(do not|don['’]t) (contact|e-?mail|write)"
+    r"|(remove|take) (me|us)\b.{0,20}\b(list|off)|remove (me|us|my (e-?mail|address))|not interested|leave (me|us) alone"
+    r"|(no longer|(do not|don['’]t)) (want|wish) (to (receive|get|hear)|(any )?(more )?e-?mails?)|no more e-?mails?"
     r"|(đừng|dừng|ngừng|ngưng) (gửi|nhận)( \w+){0,3} (nữa|thêm|email|thư|tin)"
     r"|không (muốn )?(gửi|nhận|liên hệ|liên lạc)(?! được)( \w+){0,3} nữa"
     r"|không muốn (nhận|bị)|đừng (liên hệ|liên lạc)|không liên (hệ|lạc) lại(?! được)"
@@ -218,10 +227,14 @@ _OPT_OUT = re.compile(
 )
 
 
+# The whole answer, or its first line, is just the word.
+_STOP_WORD = re.compile(r"\W*(please )?(stop|unsubscribe|remove|pass|no,? thanks|no,? thank you|dừng|ngừng)( (lại|please|nhé|giúp( \w+)?))?[ .!]*(\n|$)", re.IGNORECASE)
+
+
 def opted_out(text: str) -> bool:
     """A clear "do not write to me". The words are ones a customer uses to end
     contact; a wrong match only means that a person sends the next mail."""
-    return bool(_OPT_OUT.search(text))
+    return bool(_OPT_OUT.search(text) or _STOP_WORD.match(text))
 
 
 def unread_after(cfg: Config, validity: str | None, last: int) -> tuple[str, int, list[tuple[int, bytes]]]:
@@ -250,6 +263,57 @@ def unread_after(cfg: Config, validity: str | None, last: int) -> tuple[str, int
             pass
 
 
+# --- Office hours ----------------------------------------------------------------
+
+OPEN, CLOSE = (8, 30), (16, 0)  # there, Monday to Friday
+_ET, _CT, _MT, _PT = "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles"
+# Countries that a mail may go to by itself. With several zones, all must be open.
+ZONES: dict[str, tuple[str, ...]] = {
+    "VN": ("Asia/Ho_Chi_Minh",), "US": (_ET, _CT, _MT, _PT), "SG": ("Asia/Singapore",), "GB": ("Europe/London",),
+    "CA": ("America/Toronto", "America/Winnipeg", "America/Edmonton", "America/Vancouver"),
+    "AU": ("Australia/Sydney", "Australia/Brisbane", "Australia/Perth"), "JP": ("Asia/Tokyo",),
+}
+# States by the zone most of their people live in.
+_STATES = {
+    _ET: "CT Connecticut|DE Delaware|DC District of Columbia|FL Florida|GA Georgia|IN Indiana|KY Kentucky|ME Maine|"
+         "MD Maryland|MA Massachusetts|MI Michigan|NH New Hampshire|NJ New Jersey|NY New York|NC North Carolina|OH Ohio|"
+         "PA Pennsylvania|RI Rhode Island|SC South Carolina|VT Vermont|VA Virginia|WV West Virginia",
+    _CT: "AL Alabama|AR Arkansas|IL Illinois|IA Iowa|KS Kansas|LA Louisiana|MN Minnesota|MS Mississippi|MO Missouri|"
+         "NE Nebraska|ND North Dakota|OK Oklahoma|SD South Dakota|TN Tennessee|TX Texas|WI Wisconsin",
+    _MT: "CO Colorado|ID Idaho|MT Montana|NM New Mexico|UT Utah|WY Wyoming",
+    _PT: "CA California|NV Nevada|OR Oregon|WA Washington",
+    "America/Phoenix": "AZ Arizona", "America/Anchorage": "AK Alaska", "Pacific/Honolulu": "HI Hawaii",
+}
+_STATE_ZONE = {
+    name.casefold(): zone for zone, states in _STATES.items() for state in states.split("|") for name in state.split(" ", 1)
+}
+
+
+def zones(country: str | None, state: str | None) -> tuple[str, ...]:
+    """The time zones a customer may be in; () when nobody can tell."""
+    country = (country or "").upper()
+    if country == "US" and (one := _STATE_ZONE.get((state or "").strip().casefold())):
+        return (one,)
+    return ZONES.get(country, ())
+
+
+def next_open(where: tuple[str, ...], now: datetime) -> datetime:
+    """`now` when the office is open in all these zones, else the next quarter of
+    an hour in which it is."""
+    def is_open(t: datetime) -> bool:
+        local = [t.astimezone(ZoneInfo(z)) for z in where]
+        return all(x.weekday() < 5 and OPEN <= (x.hour, x.minute) < CLOSE for x in local)
+
+    if is_open(now):
+        return now
+    t = now.replace(minute=now.minute // 15 * 15, second=0, microsecond=0)
+    for _ in range(8 * 24 * 4):
+        t += timedelta(minutes=15)
+        if is_open(t):
+            return t
+    raise ValueError(f"no common office hours in {where}")
+
+
 # --- Sending --------------------------------------------------------------------
 
 # "[Tên người gửi]", "{{name}}": a draft nobody finished. [QC] and [AD] are the
@@ -270,6 +334,21 @@ def check(cfg: Config, to: str, text: str) -> None:
         raise Refused("thư không có nội dung")
 
 
+def _plain(text: str) -> str:
+    return " ".join(re.findall(r"\w+", text.casefold()))
+
+
+def check_first(cfg: Config, subject: str, text: str) -> None:
+    """What a first email must carry: US law (CAN-SPAM) covers mail to companies too.
+    The way to stop them is checked in server.py, where the bots ask for approval."""
+    if re.match(r"(?i)\s*(re|fwd?|tr)\s*:", subject):
+        raise Refused("tiêu đề giả làm thư trả lời (Re:/Fwd:) trong khi khách chưa từng viết cho mình")
+    if not _plain(cfg.postal):
+        raise Refused("chưa khai báo địa chỉ bưu chính của bên gửi (MAIL_POSTAL_ADDRESS trong gmail.env)")
+    if _plain(cfg.postal) not in _plain(text):
+        raise Refused(f"thư chưa ghi địa chỉ bưu chính của bên gửi: {cfg.postal}")
+
+
 def unfinished(*texts: str) -> str | None:
     """A placeholder still in the text, if any."""
     return next((m.group(0) for t in texts if (m := _BLANK.search(t or ""))), None)
@@ -277,7 +356,7 @@ def unfinished(*texts: str) -> str | None:
 
 def compose(
     cfg: Config, to: str, subject: str, text: str, message_id: str,
-    reply_to: str | None = None, automatic: bool = False,
+    reply_to: str | None = None, automatic: bool = False, first: bool = False,
 ) -> EmailMessage:
     msg = EmailMessage(policy=policy.SMTP)
     msg["From"] = Address(cfg.name or cfg.company, addr_spec=cfg.address)
@@ -289,6 +368,8 @@ def compose(
         msg["References"] = reply_to
     if automatic:
         msg["Auto-Submitted"] = "auto-replied"
+    if first:  # the "unsubscribe" button of the reader's mail program writes to us
+        msg["List-Unsubscribe"] = f"<mailto:{cfg.address}?subject=unsubscribe>"
     msg.set_content(text.strip() + "\n")
     return msg
 

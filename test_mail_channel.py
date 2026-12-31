@@ -5,13 +5,19 @@ import smtplib
 import tempfile
 import unittest
 import uuid
+from datetime import datetime
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 import event_bridge as eb
 import mail_channel as mc
 
 T, A, LEAD = (str(uuid.uuid4()) for _ in range(3))
 BOSS, BOX, CUSTOMER = "boss@company.vn", "agents@gmail.com", "lan@khach.vn"
+POSTAL = "12 Phố Huế, Hà Nội"
+FOOTER = "\n\nCông ty A, 12 Phố Huế,\nHà Nội. Nếu không muốn nhận email nữa, chị trả lời 'dừng'."
+VN = ZoneInfo("Asia/Ho_Chi_Minh")
+WORKDAY = datetime(2027, 1, 5, 10, 0, tzinfo=VN)  # a Tuesday
 
 
 def verdict(sender, result="pass"):
@@ -69,19 +75,54 @@ class Reading(unittest.TestCase):
 
     def test_opt_out_and_blanks(self):
         for yes in ("Đừng gửi email nữa", "vui lòng không nhận email nữa", "Không liên hệ lại với tôi", "please unsubscribe me",
-                    "Tôi không muốn nhận email", "không nhận email nữa"):
+                    "Tôi không muốn nhận email", "không nhận email nữa", "STOP", "Stop.\n\nJohn", "pass", "No thanks!", "No, thank you.\nAnn", "Dừng", "Please remove me from your list",
+                    "take us off this list", "Not interested, thanks", "Don't contact me again", "I no longer wish to receive these",
+                    "I don’t want any more emails", "no more emails please", "Please stop sending these"):
             self.assertTrue(mc.opted_out(yes), yes)
-        for no in ("Gửi thêm email báo giá nhé", "Tôi không nhận được email báo giá", "Sao không gửi thư báo giá cho tôi", "Bên tôi quan tâm", "liên hệ tôi thứ 3"):
+        for no in ("Gửi thêm email báo giá nhé", "Tôi không nhận được email báo giá", "Sao không gửi thư báo giá cho tôi", "Bên tôi quan tâm", "liên hệ tôi thứ 3",
+                   "We can stop by your office", "Stop by on Monday?", "Pass this to Ann please", "No thanks needed, call me", "Don't hesitate to call", "Please email me the details", "Dừng ở mức 5 người dùng nhé"):
             self.assertFalse(mc.opted_out(no), no)
         self.assertEqual(mc.unfinished("Chào", "Em là [Tên người gửi]"), "[Tên người gửi]")
         self.assertIsNone(mc.unfinished("[QC] Chào", "Xem [bảng giá](https://a.vn)"))
 
+    def test_what_a_first_mail_must_carry(self):
+        cfg = mc.Config("live", BOX, "pw", "", "", frozenset(), 20, POSTAL)
+        mc.check_first(cfg, "Mời demo", f"Chào chị{FOOTER}")  # line breaks and case do not matter
+        for settings, subject, text, why in (
+            (cfg, "Re: Mời demo", FOOTER, "trả lời"), (cfg, "FWD: x", FOOTER, "trả lời"), (cfg, "Mời", "Chào chị", "bưu chính"),
+            (mc.Config("live", BOX, "pw", "", "", frozenset(), 20), "Mời", FOOTER, "MAIL_POSTAL_ADDRESS"),
+        ):
+            with self.assertRaisesRegex(mc.Refused, why):
+                mc.check_first(settings, subject, text)
+        for yes in ("If you'd rather not hear from me, just reply 'stop'.", "Click to unsubscribe", "Reply STOP and I won't write again",
+                    "If you don't want to receive these emails, let me know.", FOOTER, "Không phù hợp thì anh/chị báo, em không làm phiền thêm."):
+            self.assertTrue(eb.server._has_way_out(yes), yes)
+        for no in ("Would next Tuesday work for a call?", "Anh/chị rảnh thứ mấy?", "We do not store your data", None):
+            self.assertFalse(eb.server._has_way_out(no), no)
+
+    def test_office_hours(self):
+        def at(where, *when):
+            return mc.next_open(where, datetime(2027, *when, tzinfo=VN)).astimezone(VN).strftime("%d %H:%M")
+
+        self.assertEqual(mc.zones("US", "ny"), mc.zones("us", " New York "))
+        self.assertEqual((mc.zones("US", "TX"), len(mc.zones("US", "?")), len(mc.zones("US", None))), (("America/Chicago",), 4, 4))
+        self.assertEqual((mc.zones(None, "CA"), mc.zones("DE", None), mc.zones("VN", None)), ((), (), ("Asia/Ho_Chi_Minh",)))
+        self.assertEqual(len({n for n in mc._STATE_ZONE}), 102)  # 50 states and DC, code and name
+        for where in mc.ZONES.values():
+            mc.next_open(where, WORKDAY)
+        vn, ny = mc.zones("VN", None), mc.zones("US", "NY")
+        self.assertEqual(at(vn, 1, 5, 10, 7), "05 10:07")
+        self.assertEqual((at(vn, 1, 5, 7, 50), at(vn, 1, 5, 16, 0), at(vn, 1, 8, 17, 0)), ("05 08:30", "06 08:30", "11 08:30"))
+        self.assertEqual((at(ny, 1, 5, 10, 0), at(ny, 7, 6, 10, 0)), ("05 20:30", "06 19:30"))  # winter and summer time
+        self.assertEqual(at(mc.zones("US", None), 1, 5, 10, 0), "05 23:30")  # 11:30 in New York, 8:30 in Los Angeles
+        self.assertEqual(at(ny, 1, 9, 10, 0), "11 20:30")  # Saturday in Hanoi, Friday night there
+
     def test_settings(self):
         with tempfile.NamedTemporaryFile("w", encoding="utf-8") as f:
-            f.write(f"# MAIL_MODE=live\nMAIL_MODE=test\nMAIL_ADDRESS={BOX}\nMAIL_APP_PASSWORD=ab cd ef\nMAIL_ALLOWED= Boss@Company.vn , rác,\n")
+            f.write(f"# MAIL_MODE=live\nMAIL_MODE=test\nMAIL_ADDRESS={BOX}\nMAIL_APP_PASSWORD=ab cd ef\nMAIL_ALLOWED= Boss@Company.vn , rác,\nMAIL_POSTAL_ADDRESS=\"{POSTAL}\"\n")
             f.flush()
             cfg = mc.config(f.name)
-            self.assertEqual((cfg.mode, cfg.password, cfg.allowed, cfg.per_day), ("test", "abcdef", {BOSS}, 20))
+            self.assertEqual((cfg.mode, cfg.password, cfg.allowed, cfg.per_day, cfg.postal), ("test", "abcdef", {BOSS}, 20, POSTAL))
             f.write("MAIL_MODE=off\n")
             f.flush()
             self.assertFalse(mc.config(f.name).on)
@@ -99,9 +140,27 @@ class Flow(unittest.TestCase):
         self.view = {
             "ticket": "[DUYỆT] X", "ticket_id": T, "approval_id": A, "decision": "approved", "kind": "send",
             "lead_id": LEAD, "decided_at": "2026-12-30T01:00:00Z", "channel": "email", "recipient": CUSTOMER,
-            "subject": "Mời demo", "content": "Chào chị Lan,\nEm gửi lời mời.", "approver": "duc.tran@localhost",
+            "subject": "Mời demo", "content": f"Chào chị Lan,\nEm gửi lời mời.{FOOTER}", "approver": "duc.tran@localhost",
         }
         self.shown = None
+        self.lead = {"id": LEAD, "country": "VN", "marketing_consent": ""}
+        self.others, self.contacts, self.spoke, self.stopped = [], [], [], []
+
+        def get(path, params=None):
+            if path.startswith("/api/leads/"):
+                return {"open_leads": {"open_leads": self.others}} if params else {"lead_obj": self.lead}
+            if path == "/api/contacts/":
+                return {"contact_obj_list": self.contacts}
+            return {"cases_obj": {"description": self.shown or self.document()}}
+
+        class Clock(datetime):
+            now_is = WORKDAY
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.now_is.astimezone(tz)
+
+        self.clock = Clock
 
         def log_reply(lead, kind, body, subject=None):
             self.logged.append((lead, body, subject))
@@ -115,7 +174,10 @@ class Flow(unittest.TestCase):
             (eb.server, "crm_log_reply", log_reply),
             (eb.server, "crm_create_lead", self.make_lead),
             (eb.server, "_find_duplicate_lead", lambda *_a: None),
-            (eb.server, "_get", lambda *_a, **_k: {"cases_obj": {"description": self.shown or self.document()}}),
+            (eb.server, "_get", get),
+            (eb.server, "_lead_interactions", lambda _l: self.spoke),
+            (eb.server, "crm_stop_contact", lambda lead, reason: self.stopped.append((lead, reason))),
+            (eb, "datetime", Clock),
             (eb.server, "_post", lambda path, body: self.notes.append(body["comment"])),
             (eb.server, "_patch", lambda path, body: self.patched.append((path, body))),
         ):
@@ -124,7 +186,7 @@ class Flow(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def mode(self, mode, per_day=20):
-        self.cfg = mc.Config(mode, BOX, "pw", "Lan Anh", "Công ty A", frozenset({BOSS}), per_day)
+        self.cfg = mc.Config(mode, BOX, "pw", "Lan Anh", "Công ty A", frozenset({BOSS}), per_day, POSTAL)
 
     def document(self):
         v = self.view
@@ -172,8 +234,94 @@ class Flow(unittest.TestCase):
         self.store.stop_mail(CUSTOMER)
         self.view = {**good, "approval_id": str(uuid.uuid4())}
         self.approve()
-        self.assertIn("không gửi email nữa", self.notes[-1])
+        self.assertIn("danh sách không gửi", self.notes[-1])
         self.assertEqual((self.sent, self.patched), ([], []))
+
+    def again(self, **change):
+        self.view = {**self.view, **change, "approval_id": str(uuid.uuid4())}
+        return self.approve()
+
+    def test_nobody_writes_to_who_refused(self):
+        refused = {"email": CUSTOMER.upper(), "marketing_consent": "withdrawn"}
+        self.lead["marketing_consent"] = "withdrawn"
+        self.again(channel="zalo", recipient="Lan, 0900")
+        self.assertIn("KHÔNG GỬI tin này, trên bất kỳ kênh nào", self.notes[-1])
+        self.again(channel="email", recipient=CUSTOMER)
+        self.assertIn("ghi trên lead", self.notes[-1])
+        self.lead["marketing_consent"] = ""
+        for where in (self.others, self.contacts):
+            where.append(refused)
+            self.again()
+            self.assertIn("bản ghi khác", self.notes[-1])
+            where.clear()
+        self.others.append({"email": "lan@khach.vn.example.com", "marketing_consent": "withdrawn"})  # only looks alike
+        self.assertEqual(self.sent, [])
+        self.again()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_whole_company_can_be_stopped(self):
+        self.store.stop_mail("@khach.vn")
+        self.assertTrue(self.store.is_stopped("a@khach.vn") and self.store.is_stopped("a@hn.khach.vn"))
+        self.assertFalse(self.store.is_stopped("a@notkhach.vn") or self.store.is_stopped("a@khach.vn.com"))
+        self.assertTrue(self.store.allow_mail("@khach.vn") and not self.store.is_stopped("a@khach.vn"))
+
+    def test_first_mail_needs_address_and_way_out(self):
+        self.again(content="Chào chị, em ở 12 Phố Huế, Hà Nội")
+        self.assertIn("từ chối nhận tin", self.notes[-1])
+        self.again(content="Không muốn nhận email nữa thì báo em")
+        self.assertIn("bưu chính", self.notes[-1])
+        self.again(content=f"Chào{FOOTER}", subject="Re: hợp tác")
+        self.assertIn("tiêu đề giả", self.notes[-1])
+        self.assertEqual(self.sent, [])
+        self.spoke.append({"direction": "inbound", "kind": "meeting"})  # they met: this is not a first mail
+        self.again(content="Tóm tắt buổi gặp", subject="Tóm tắt")
+        self.assertIsNone(self.sent[0]["List-Unsubscribe"])
+        self.spoke.clear()
+        self.again(content=f"Chào{FOOTER}", subject="Mời demo")
+        self.assertEqual(self.sent[1]["List-Unsubscribe"], f"<mailto:{BOX}?subject=unsubscribe>")
+
+    def test_a_mail_that_cannot_go_is_named_before_approval(self):
+        self.again(decision="pending", content="Chào chị Lan")
+        self.assertIn("CHƯA NÊN DUYỆT", self.notes[-1])
+        self.assertIn(POSTAL, self.notes[-1])
+        self.again(decision="pending", content=f"Chào{FOOTER}")
+        self.assertNotIn("CHƯA NÊN", self.notes[-1])
+        self.assertEqual(self.sent, [])
+
+    def test_first_mail_waits_for_office_hours_there(self):
+        self.lead.update(country="US", state="NY")
+        event = self.approve()
+        self.assertEqual((event["state"], event["attempts"], self.sent), ("queued", 0, []))
+        self.assertEqual(datetime.fromtimestamp(event["due"], VN).strftime("%d %H:%M"), "05 20:30")
+        self.assertIn("20:30 ngày 05/01 giờ Việt Nam (08:30 giờ New York)", self.notes[-1])
+        self.assertNotIn("@duc.tran", self.notes[-1])
+        self.store.update(event["key"], due=0)
+        eb.run_direct(self.store)
+        self.assertEqual(len(self.notes), 1)  # said once
+        self.lead["marketing_consent"] = "withdrawn"  # refused while the mail waited
+        self.clock.now_is = datetime(2027, 1, 5, 20, 31, tzinfo=VN)
+        self.store.update(event["key"], due=0)
+        eb.run_direct(self.store)
+        self.assertEqual((self.sent, "KHÔNG GỬI" in self.notes[-1]), ([], True))
+        self.lead["marketing_consent"] = ""
+        self.again()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_country_must_be_known(self):
+        self.lead["country"] = None
+        event = self.approve()
+        self.assertEqual((event["state"], self.sent), ("queued", []))
+        self.assertIn("Điền Country", self.notes[-1])
+        self.lead["country"] = "VN"
+        self.store.update(event["key"], due=0)
+        eb.run_direct(self.store)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_an_answer_does_not_wait(self):
+        self.clock.now_is = datetime(2027, 1, 9, 23, 0, tzinfo=VN)
+        self.take(sender=CUSTOMER, subject="Hỏi giá", text="Gửi tôi thông tin")
+        self.again(content="Dạ, em gửi chị thông tin.", subject=None)
+        self.assertEqual(self.sent[-1]["Subject"], "Re: Hỏi giá")
 
     def test_other_channels_and_mail_off_stay_with_a_person(self):
         self.view["channel"] = "zalo"
@@ -282,7 +430,16 @@ class Flow(unittest.TestCase):
         eb.run_direct(self.store)
         self.assertEqual(self.sent, [])
         self.assertTrue(self.store.is_stopped(CUSTOMER))
+        self.assertEqual(self.stopped[0][0], LEAD)
+        self.assertIn("Đừng gửi", self.stopped[0][1])
         self.assertEqual(self.store.next_turn()["action"], "mail")  # the bot still ends the [LIFE] chain
+
+    def test_unsubscribe_button(self):
+        self.take(sender=CUSTOMER, subject="unsubscribe", text="")
+        self.take(2, sender="a@b.vn", subject="Unsubscribe", text="", auth="x", mid="<m2@x>")  # a stranger nobody verified
+        self.take(3, sender="c@d.vn", subject="unsubscribe", text="", Precedence="bulk", mid="<m3@x>")
+        self.assertTrue(all(map(self.store.is_stopped, (CUSTOMER, "a@b.vn", "c@d.vn"))))
+        self.assertEqual(len(self.stopped), 1)
 
     def test_answer_from_a_colleague_joins_the_lead(self):
         self.approve()

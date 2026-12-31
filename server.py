@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
+from datetime import date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -11,6 +14,7 @@ from mcp.server.fastmcp import FastMCP
 BASE = os.environ.get("BOTTLECRM_URL", "").rstrip("/")
 TOKEN = os.environ.get("BOTTLECRM_TOKEN", "")
 MAX_LIMIT = int(os.environ.get("BOTTLECRM_MAX_LIMIT", "50"))
+_TZ = ZoneInfo(os.environ.get("BOTTLECRM_TZ", "Asia/Ho_Chi_Minh"))  # what "today" means
 
 mcp = FastMCP(
     "bottlecrm",
@@ -418,6 +422,50 @@ def _guard_human_task(task_id: str, body: dict[str, Any]) -> None:
         )
 
 
+# The CRM's own "Marketing consent" of a lead or contact. It dates every change.
+_STOPPED = "withdrawn"
+# How a mail tells its reader to end contact, in the bots' two languages.
+_WAY_OUT = re.compile(
+    r"unsubscribe|opt[ -]?out|\b(prefer|rather|like|want|wish)\b[^.!?\n]{0,30}\bnot\b[^.!?\n]{0,30}\b(hear|receive|contact|e-?mail)"
+    r"|(\bnot|n['’]t)\b[^.!?\n]{0,15}\b(want|wish|like)\b[^.!?\n]{0,30}\b(e-?mails?|messages?|hear|contact)"
+    r"|\b(reply|let me know|tell me)\b[^.!?\n]{0,60}\b(stop|remove you|won['’]t (write|e-?mail|contact))"
+    r"|không (muốn )?nhận|từ chối nhận|ngừng (gửi|nhận)|dừng (gửi|nhận)|không (gửi|liên hệ|làm phiền)[^.!?\n]{0,20}(nữa|thêm)",
+    re.IGNORECASE,
+)
+
+
+def _has_way_out(text: str | None) -> bool:
+    return bool(_WAY_OUT.search(text or ""))
+
+
+def _wrote_to_us(interactions: list[dict[str, Any]]) -> bool:
+    """Whether the customer ever wrote, called or met: then a mail is an answer in
+    a conversation, not a first approach."""
+    return any(i["direction"] == "inbound" for i in interactions)
+
+
+# What became of the meeting a lead agreed to; fields made by
+# demo-sim/create_meeting_fields.py. The fee depends on it.
+_MEETING = {
+    "booked": "Đã đặt hẹn", "no_show": "Khách không tới", "held": "Đã họp",
+    "qualified": "Đạt", "rejected": "Không đạt",
+}
+_MEETING_BY_PERSON = ("qualified", "rejected")
+_MEETING_FIELDS = ("sql_status", "sql_meeting_date", "sql_minutes", "sql_note")
+
+
+def _guard_lead(body: dict[str, Any]) -> None:
+    """Consent and the meeting result are evidence, so no free-form write sets them."""
+    if "marketing_consent" in body:
+        raise ValueError(
+            "Refused: consent is entered by a person in the CRM. For a customer who wants no more "
+            "messages use crm_stop_contact. Nothing was written."
+        )
+    fields = body.get("custom_fields")
+    if fields is not None and (not isinstance(fields, dict) or set(_MEETING_FIELDS) & set(fields)):
+        raise ValueError("Refused: use crm_set_meeting for the meeting fields. Nothing was written.")
+
+
 def _lead_interactions(lead_id: str) -> list[dict[str, Any]]:
     return _get("/api/interactions/", {"lead": lead_id, "limit": 200})["interactions"]
 
@@ -439,11 +487,18 @@ def crm_list_leads(
     search: str | None = None,
     status: str | None = None,
     limit: int = 20,
+    meeting: str | None = None,
 ) -> Any:
-    """List leads. Optional search and status filters."""
+    """List leads. Optional search and status filters.
+
+    meeting: only leads whose meeting is booked | no_show | held | qualified |
+        rejected (see crm_set_meeting).
+    """
+    if meeting is not None and meeting not in _MEETING:
+        raise ValueError("meeting must be one of: " + ", ".join(_MEETING))
     return _get(
         "/api/leads/",
-        {"search": search, "status": status, "limit": _cap(limit)},
+        {"search": search, "status": status, "limit": _cap(limit), "cf_sql_status": meeting},
     )
 
 
@@ -461,7 +516,82 @@ def crm_update_lead(lead_id: str, fields_json: str) -> Any:
     body = json.loads(fields_json)
     if not isinstance(body, dict):
         raise ValueError("fields_json must be a JSON object")
+    _guard_lead(body)
     return _patch(f"/api/leads/{lead_id}/", body)
+
+
+@mcp.tool()
+def crm_stop_contact(lead_id: str, reason: str) -> Any:
+    """The customer asked for no more messages: mark the lead so that nobody writes.
+
+    Sets the lead's marketing consent to "withdrawn" and completes its open [LIFE]
+    tasks. From then on crm_request_approval refuses a message to this lead on any
+    channel, and the system sends it no email. Only a person can undo it, in the CRM.
+    reason: the customer's own words, or where a person said they were heard.
+    Calling it twice changes nothing more.
+    """
+    if not reason.strip():
+        raise ValueError("reason must say how the customer refused")
+    lead = _get(f"/api/leads/{lead_id}/")["lead_obj"]
+    already = lead.get("marketing_consent") == _STOPPED
+    if not already:
+        _patch(f"/api/leads/{lead_id}/", {"marketing_consent": _STOPPED})
+    closed = []
+    for task in crm_list_tasks(status="open", search="[LIFE]", lead=lead_id, limit=MAX_LIMIT)["tasks"]:
+        if str(task.get("title") or "").strip().upper().startswith("[LIFE]"):
+            crm_update_task(
+                task["id"], status="Completed",
+                append_description=f"Dừng: khách không muốn nhận tin nữa. {' '.join(reason.split())[:300]}",
+            )
+            closed.append(task["id"])
+    return {"lead_id": lead_id, "duplicate": already, "closed_tasks": closed}
+
+
+@mcp.tool()
+def crm_set_meeting(
+    lead_id: str,
+    status: str,
+    meeting_date: str,
+    minutes: int | None = None,
+    note: str | None = None,
+) -> Any:
+    """Record on the lead what became of its meeting. Replaces the last state.
+
+    status: booked (both sides agreed on a date) | no_show (nobody came) | held
+        (it took place).
+    held needs minutes, and the meeting or call logged first with crm_log_reply.
+    qualified / rejected decide the fee: a person sets them on the lead in the CRM
+    ("Kết quả lịch hẹn"), after which this tool changes nothing.
+    meeting_date: YYYY-MM-DD, as a person gave it; never guess.
+    note: one line, e.g. who came.
+    """
+    if status in _MEETING_BY_PERSON:
+        raise ValueError("Refused: a person sets qualified / rejected on the lead in the CRM. Nothing was written.")
+    if status not in _MEETING:
+        raise ValueError("status must be one of: booked, no_show, held")
+    day = date.fromisoformat(meeting_date)
+    today = datetime.now(_TZ).date()
+    if status != "booked" and day > today:
+        raise ValueError(f"A meeting on {day} cannot be {status} yet: today is {today}")
+    if status == "held":
+        if not minutes or minutes < 1:
+            raise ValueError("held needs minutes: how long the meeting took. Ask, do not guess.")
+        if not any(i["direction"] == "inbound" and i["kind"] in ("meeting", "call") for i in _lead_interactions(lead_id)):
+            raise ValueError("Log the meeting first with crm_log_reply (kind=meeting or call). Nothing was written.")
+    before = _get(f"/api/leads/{lead_id}/")["lead_obj"].get("custom_fields") or {}
+    if before.get("sql_status") in _MEETING_BY_PERSON:
+        raise ValueError(f"Refused: a person already set {before['sql_status']}. Nothing was written.")
+    # An empty value clears what an earlier state left.
+    fields = {
+        "sql_status": status, "sql_meeting_date": meeting_date,
+        "sql_minutes": minutes if status == "held" else None, "sql_note": " ".join((note or "").split())[:500],
+    }
+    _patch(f"/api/leads/{lead_id}/", {"custom_fields": fields})
+    # The CRM drops a field it does not know without a word.
+    after = _get(f"/api/leads/{lead_id}/")["lead_obj"].get("custom_fields") or {}
+    if after.get("sql_status") != status:
+        raise RuntimeError("The CRM has no meeting fields yet: run demo-sim/create_meeting_fields.py")
+    return {"lead_id": lead_id, "before": before.get("sql_status"), "meeting": {k: after.get(k) for k in _MEETING_FIELDS}}
 
 
 @mcp.tool()
@@ -579,7 +709,9 @@ def crm_request_approval(
         characters in all.
     content: exactly what is to be approved; for send, the message word for word.
     send also needs lead_id and channel: email | zalo | linkedin | whatsapp | sms |
-        call. recipient: only what the CRM holds. subject: for an email.
+        call. recipient: only what the CRM holds. subject: for an email. Refused when
+        the customer asked for no more messages. A first email also needs a line
+        saying how to stop them, and the sender's postal address.
     followup_task_id: the [LIFE] task this message belongs to.
     context: one line on why, or ids of related records.
     ticket_id: pass it only to submit a NEW version after a rejection.
@@ -597,7 +729,14 @@ def crm_request_approval(
     if kind == "send":
         if not lead_id or not channel:
             raise ValueError("kind=send needs lead_id and channel")
-        _get(f"/api/leads/{lead_id}/")  # a wrong id fails here, before any write
+        lead = _get(f"/api/leads/{lead_id}/")["lead_obj"]  # a wrong id fails here, before any write
+        if lead.get("marketing_consent") == _STOPPED:
+            raise ValueError("Refused: this customer asked for no more messages. Nothing was written.")
+        if channel == "email" and not _has_way_out(content) and not _wrote_to_us(_lead_interactions(lead_id)):
+            raise ValueError(
+                "Refused: a first email must tell the reader how to stop them, e.g. \"If you'd rather not "
+                "hear from me, just reply 'stop'.\" / \"Nếu không muốn nhận email nữa, anh/chị trả lời 'dừng'.\""
+            )
     if followup_task_id:
         step = crm_get_task(followup_task_id)["task"]
         if not str(step.get("title") or "").strip().upper().startswith("[LIFE]"):
@@ -1030,7 +1169,8 @@ def crm_create_lead(
         (or the same title when no company_name), nothing is created and the
         tool returns {"duplicate": true, "matched_by": ..., "lead": <existing>}.
     extra_json: optional JSON object merged into the body (city, job_title,
-        source_detail, source_ref, ...).
+        country as two letters, state, source_detail, source_ref, ...). Always give
+        country, and state for the US: an email waits for the office hours there.
 
     On success returns {"duplicate": false, "id": ..., "lead": <created lead>}.
     The new lead is created by the MCP token's user, so it is visible to it.
@@ -1079,6 +1219,7 @@ def crm_create_lead(
         body["source"] = key or wanted
     if extra_json:
         body.update(_extra(extra_json))
+    _guard_lead(body)
 
     try:
         created = _post("/api/leads/", body)

@@ -44,6 +44,7 @@ class Bridge(unittest.TestCase):
             ("crm_check_approval", lambda _t: self.now),
             ("crm_log_outreach", self.log_outreach),
             ("_post", lambda path, body: self.notes.append((path, body))),
+            ("_get", lambda *_a, **_k: {"lead_obj": {"marketing_consent": ""}}),
         ):
             self.patch(eb.server, target, value)
         self.patch(eb.time, "sleep", lambda _s: None)

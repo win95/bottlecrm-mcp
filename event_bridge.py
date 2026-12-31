@@ -25,6 +25,9 @@ exception is an order, whose text comes from a verified person on the allow list
     event_bridge.py status     recent events
     event_bridge.py health     exit 1 when the CRM has not been read lately
     event_bridge.py mail-check try the Gmail address and password; sends nothing
+    event_bridge.py stop WHO   never mail WHO: an address, or @company.com for all of it
+    event_bridge.py allow WHO  undo that, when the customer asks to hear from us again
+    event_bridge.py stops      who is never mailed
 """
 
 from __future__ import annotations
@@ -391,8 +394,14 @@ class Store:
     def stop_mail(self, address: str) -> None:
         self._run("INSERT OR IGNORE INTO mail_stop VALUES (?,?)", address, time.time())
 
+    def allow_mail(self, address: str) -> bool:
+        return self._run("DELETE FROM mail_stop WHERE address=?", address) == 1
+
     def is_stopped(self, address: str) -> bool:
-        return bool(self._all("SELECT 1 FROM mail_stop WHERE address=?", address))
+        """The address itself, or its whole domain or a domain above that ("@x.com")."""
+        parts = address.rpartition("@")[2].split(".")
+        names = [address, *("@" + ".".join(parts[n:]) for n in range(len(parts)))]
+        return bool(self._all(f"SELECT 1 FROM mail_stop WHERE address IN ({','.join('?' * len(names))})", *names))
 
 
 # --- CRM -> events --------------------------------------------------------------
@@ -634,11 +643,21 @@ def handle_direct(store: Store, event: dict[str, Any], data: dict[str, Any]) -> 
         return send_plain(store, event, data)
     ticket = data["ticket_id"]
     if event["action"] == "pending":
-        note(ticket, "Có yêu cầu mới chờ duyệt. Xem nội dung ở ticket này, duyệt tại Tickets → Approvals.")
+        text, view = "Có yêu cầu mới chờ duyệt. Xem nội dung ở ticket này, duyệt tại Tickets → Approvals.", server.crm_check_approval(ticket)
+        if view.get("channel") == "email" and mail_channel.config().on:
+            try:
+                ready_mail(store, view)
+            except Refused as exc:
+                text += f" CHƯA NÊN DUYỆT: hệ thống sẽ không gửi được thư này vì {exc}. Từ chối kèm lý do này để bot sửa."
+        note(ticket, text)
         return "notified"
     if event["action"] == "approved":
         view = server.crm_check_approval(ticket)
         why = ""
+        if data["kind"] == "send" and (who := stopped_by(store, view)):
+            note(ticket, f"KHÔNG GỬI tin này, trên bất kỳ kênh nào: {who}. Chưa có gì được gửi. Không đóng ticket "
+                         "theo kiểu đã gửi; hủy yêu cầu duyệt.")
+            return f"not sent: {who}"
         if view.get("channel") == "email" and mail_channel.config().on:
             try:
                 return send_approved(store, view)
@@ -671,7 +690,9 @@ def run_direct(store: Store) -> None:
                 continue
             result = handle_direct(store, event, data)
         except Later as exc:
-            store.update(event["key"], due=time.time() + 3600, result=str(exc))
+            store.update(event["key"], due=exc.at or time.time() + 3600, result=str(exc))
+            if str(exc) != event["result"]:  # say it once, not every hour
+                report(data, f"Chưa gửi email này: {exc}. Hệ thống tự gửi khi đủ điều kiện, không cần gửi tay.", mention=False)
         except Unsure as exc:
             store.update(event["key"], state="needs_human", result=f"may have been sent: {exc}"[:500])
             report(data, "Không chắc email đã đi chưa vì mất kết nối giữa chừng. Kiểm tra mục Đã gửi của Gmail: có rồi "
@@ -714,6 +735,7 @@ def report(data: dict[str, Any], text: str, mention: bool = True) -> None:
 def deliver(
     store: Store, key: str, to: str, subject: str, text: str, *, reply_to: str | None = None,
     customer: bool = False, lead: str | None = None, ticket: str | None = None, automatic: bool = False,
+    first: bool = False,
 ) -> bool:
     """Send one mail, once: the key is claimed before Gmail hears of it. False when
     it had already gone out."""
@@ -725,9 +747,9 @@ def deliver(
         raise Unsure("an earlier try was cut off")
     mail_channel.check(cfg, to, text)
     if store.mails_today() >= cfg.per_day:
-        raise Later(f"{cfg.per_day} mails went out in the last 24 hours")
+        raise Later(f"đã đủ {cfg.per_day} email trong 24 giờ qua")
     message_id = mail_channel.new_id(cfg)
-    msg = mail_channel.compose(cfg, to, subject, text, message_id, reply_to, automatic)
+    msg = mail_channel.compose(cfg, to, subject, text, message_id, reply_to, automatic, first)
     if not store.claim_mail(key, to, message_id, customer, lead, ticket):
         raise Unsure("another try is under way")
     try:
@@ -742,10 +764,78 @@ def deliver(
     return True
 
 
+def stopped_by(store: Store, view: dict[str, Any]) -> str | None:
+    """Why nobody may write to this customer, or None. Asked again right before
+    sending: a customer can refuse while a request waits for approval."""
+    said = "khách đã yêu cầu không nhận tin nữa"
+    if lead := _uid(view["lead_id"]):
+        if server._get(f"/api/leads/{lead}/")["lead_obj"].get("marketing_consent") == server._STOPPED:
+            return f"{said} (ghi trên lead)"
+    found = getaddresses([view["recipient"] or ""])
+    to = found[0][1].lower() if len(found) == 1 else ""
+    if not mail_channel.is_address(to):
+        return None
+    if store.is_stopped(to):
+        return f"{to} nằm trong danh sách không gửi"
+    # The same person can also be another lead, or a contact.
+    others = [*server._lead_rows(server._get("/api/leads/", {"search": to, "limit": 20})),
+              *_contact_rows(server._get("/api/contacts/", {"search": to, "limit": 20}))]
+    if any((r.get("email") or "").lower() == to and r.get("marketing_consent") == server._STOPPED for r in others):
+        return f"{said} (ghi ở bản ghi khác có email {to})"
+    return None
+
+
+def _contact_rows(page: dict[str, Any]) -> list[dict[str, Any]]:
+    return page["contact_obj_list"]
+
+
+def wait_for_office_hours(lead: dict[str, Any]) -> None:
+    """A first mail goes out while the customer is at work."""
+    where = mail_channel.zones(lead.get("country"), lead.get("state"))
+    if not where:
+        raise Later(
+            f"chưa biết giờ làm việc của khách vì lead ghi quốc gia là {lead.get('country') or 'trống'}. "
+            "Điền Country (Mỹ thì thêm State) vào lead"
+        )
+    now = datetime.now(TZ)
+    at = mail_channel.next_open(where, now)
+    if at > now:
+        there = at.astimezone(ZoneInfo(where[0]))
+        raise Later(
+            f"ngoài giờ làm việc của khách, hẹn {at.astimezone(TZ):%H:%M ngày %d/%m} giờ Việt Nam "
+            f"({there:%H:%M} giờ {where[0].rpartition('/')[2].replace('_', ' ')})", at.timestamp(),
+        )
+
+
+def ready_mail(store: Store, view: dict[str, Any]) -> dict[str, Any]:
+    """What deliver() needs for this request's mail. Refused when it cannot go out
+    as it is written; asked when the request comes in too, because nobody can
+    change its text once it is approved."""
+    found = getaddresses([view["recipient"] or ""])
+    to = found[0][1].lower() if len(found) == 1 else ""
+    if who := stopped_by(store, view):
+        raise Refused(who)
+    content = view["content"] or ""
+    earlier = store.last_mail_from(to)
+    subject = view["subject"] or (f"Re: {re.sub(r'(?i)^(re: *)+', '', earlier['subject'])}" if earlier else "")
+    if not subject:
+        raise Refused("thư chưa có tiêu đề")
+    if blank := mail_channel.unfinished(subject, content):
+        raise Refused(f"thư còn chỗ chưa điền: {blank}")
+    cfg, lead = mail_channel.config(), _uid(view["lead_id"])
+    mail_channel.check(cfg, to, content)
+    first = view["kind"] == "send" and not earlier and not (lead and server._wrote_to_us(server._lead_interactions(lead)))
+    if first:
+        mail_channel.check_first(cfg, subject, content)
+        if not server._has_way_out(content):
+            raise Refused("thư chưa ghi cách để khách từ chối nhận tin")
+    return {"to": to, "subject": subject, "text": content, "reply_to": earlier and earlier["message_id"], "lead": lead, "first": first}
+
+
 def send_approved(store: Store, view: dict[str, Any]) -> str:
     """Send an approved email as it was approved, then close its ticket, which is
     how the rest of the system knows that it went out."""
-    ticket, content = view["ticket_id"], view["content"] or ""
+    ticket = view["ticket_id"]
     if not view["approver"] or _by_bot({"email": view["approver"]}):
         raise Refused("không thấy người duyệt")
     shown = server._read_document(server._get(f"/api/cases/{ticket}/")["cases_obj"].get("description") or "")
@@ -753,23 +843,14 @@ def send_approved(store: Store, view: dict[str, Any]) -> str:
         view["content"], view["recipient"], view["subject"]
     ):
         raise Refused("chữ trong ticket khác bản đã duyệt")
-    found = getaddresses([view["recipient"] or ""])
-    to = found[0][1].lower() if len(found) == 1 else ""
-    if store.is_stopped(to):
-        raise Refused("khách đã yêu cầu không gửi email nữa")
-    earlier = store.last_mail_from(to)
-    subject = view["subject"] or (f"Re: {re.sub(r'(?i)^(re: *)+', '', earlier['subject'])}" if earlier else "")
-    if not subject:
-        raise Refused("thư chưa có tiêu đề")
-    if blank := mail_channel.unfinished(subject, content):
-        raise Refused(f"thư còn chỗ chưa điền: {blank}")
-    deliver(
-        store, f"approval:{view['approval_id']}", to, subject, content,
-        reply_to=earlier and earlier["message_id"], customer=True, lead=_uid(view["lead_id"]), ticket=ticket,
-    )
+    mail = ready_mail(store, view)
+    # In test mode it goes to our own people, who read it when they like.
+    if mail["first"] and mail_channel.config().mode == "live":
+        wait_for_office_hours(server._get(f"/api/leads/{mail['lead']}/")["lead_obj"] if mail["lead"] else {})
+    deliver(store, f"approval:{view['approval_id']}", customer=True, ticket=ticket, **mail)
     server._patch(f"/api/cases/{ticket}/", {"status": "Closed"})
-    report({"ticket_id": ticket}, f"Hệ thống đã gửi email này tới {to} và đóng ticket. Không gửi lại.", mention=False)
-    return f"mail sent to {to}"
+    report({"ticket_id": ticket}, f"Hệ thống đã gửi email này tới {mail['to']} và đóng ticket. Không gửi lại.", mention=False)
+    return f"mail sent to {mail['to']}"
 
 
 def send_plain(store: Store, event: dict[str, Any], data: dict[str, Any]) -> str:
@@ -861,9 +942,11 @@ def take_customer_mail(store: Store, cfg: mail_channel.Config, key: str, mail: m
     if mail.attachments:
         body += f"\n\nTệp đính kèm, xem trong hộp thư: {', '.join(mail.attachments)}"
     logged = server.crm_log_reply(lead, "email", f"{body}\n\n[mail:{key}]", mail.subject)
-    stopped = mail_channel.opted_out(words)
+    stopped = mail_channel.opted_out(words) or asks_to_stop(mail)
     if stopped:
         store.stop_mail(mail.sender)
+        # On the lead too: there people see it, and it holds for every channel.
+        server.crm_stop_contact(lead, f"Email từ {mail.sender}: {words[:200]}")
     interaction = logged["interaction_id"]
     store.add(_event(
         f"reply:{interaction}", "mail", LIFECYCLE, interaction_id=interaction, lead_id=lead, short=str(interaction)[:4],
@@ -879,10 +962,17 @@ def take_customer_mail(store: Store, cfg: mail_channel.Config, key: str, mail: m
     return result
 
 
+def asks_to_stop(mail: mail_channel.Mail) -> bool:
+    """The mail that an "unsubscribe" button writes; it often has no text."""
+    return bool(re.fullmatch(r"\W*(unsubscribe|stop)\W*", mail.subject, re.IGNORECASE))
+
+
 def take_mail(store: Store, cfg: mail_channel.Config, key: str, mail: mail_channel.Mail) -> str:
     """Decide what one incoming mail is, and queue what follows from it."""
     ours = store.sent_as(mail.references) if mail.references else None
     staff = mail.sender in cfg.allowed
+    if mail.sender and not staff and asks_to_stop(mail):
+        store.stop_mail(mail.sender)  # whatever else this mail is taken for
     if not mail.sender or mail.sender == cfg.address or mail.automatic:
         if ours and ours["ticket"] and mail.sender.startswith(("mailer-daemon@", "postmaster@")):
             report({"ticket_id": ours["ticket"]}, f"Email gửi tới {ours['recipient']} bị trả lại. Kiểm tra địa chỉ, chưa tính là khách đã nhận.")
@@ -1136,6 +1226,22 @@ def main() -> int:
             print(f"Gmail refused: {type(exc).__name__}: {str(exc)[:300]}")
             return 1
         print(f"Gmail accepts {cfg.address}. Mode {cfg.mode}, {len(cfg.allowed)} on the allow list, name {cfg.name!r}, company {cfg.company!r}")
+        return 0
+    if command == "stops":
+        for row in store._all("SELECT * FROM mail_stop ORDER BY at DESC"):
+            print(f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(row['at']))}  {row['address']}")
+        return 0
+    if command in ("stop", "allow") and len(sys.argv) == 3:
+        who = sys.argv[2].strip().lower()
+        if not mail_channel.is_address(who if not who.startswith("@") else f"x{who}"):
+            print("an address, or @company.com for everyone there")
+            return 2
+        if command == "allow":
+            print(f"{who} {'may be mailed again' if store.allow_mail(who) else 'was not on the list'}; "
+                  "a lead or contact marked as withdrawn is changed in the CRM")
+            return 0
+        store.stop_mail(who)
+        print(f"no more mail to {who}")
         return 0
     if command != "run":
         print(__doc__)
