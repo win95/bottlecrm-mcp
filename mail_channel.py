@@ -388,7 +388,7 @@ def next_open(where: tuple[str, ...], now: datetime) -> datetime:
 
 # "[Tên người gửi]", "{{name}}": a draft nobody finished. [QC] and [AD] are the
 # labels the law asks for on advertising.
-_BLANK = re.compile(r"\[(?!(?:QC|AD|DEMO)\])[^\]\[\n]{2,60}\](?!\()|\{\{|cần bổ sung", re.IGNORECASE)
+_BLANK = re.compile(r"\[(?!(?:QC|AD|DEMO)\])[^\]\[\n]{2,60}\](?!\()|\{\{|cần bổ sung|chờ duyệt trước khi gửi", re.IGNORECASE)
 
 
 def check(cfg: Config, to: str, text: str, notice: bool = False) -> None:
@@ -416,7 +416,8 @@ def check_first(cfg: Config, subject: str, text: str) -> None:
     if re.match(r"(?i)\s*(re|fwd?|tr)\s*:", subject):
         raise Refused("tiêu đề giả làm thư trả lời (Re:/Fwd:) trong khi khách chưa từng viết cho mình")
     if not _plain(cfg.postal):
-        raise Refused("chưa khai báo địa chỉ bưu chính của bên gửi (MAIL_POSTAL_ADDRESS trong gmail.env)")
+        raise Refused("chưa khai báo địa chỉ bưu chính của bên gửi (MAIL_POSTAL_ADDRESS trong gmail.env; "
+                      "với khách thuê khác: dòng \"Địa chỉ bưu chính\" trong hồ sơ của họ)")
     if _plain(cfg.postal) not in _plain(text):
         raise Refused(f"thư chưa ghi địa chỉ bưu chính của bên gửi: {cfg.postal}")
 

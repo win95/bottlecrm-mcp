@@ -1,7 +1,11 @@
+import ast
 import asyncio
 import json
+import pathlib
 import unittest
 from unittest import mock
+
+import httpx
 
 import server
 
@@ -33,6 +37,95 @@ class City(unittest.TestCase):
 
 
 MEMBER = {"id": "p1", "role": "USER", "user_details": {"email": "a@x.vn", "name": "An", "last_login": "2026-12-01"}}
+
+
+class Wiring(unittest.TestCase):
+    def test_no_function_is_defined_twice(self):
+        """A second "def _client" once replaced the one that opens the connection."""
+        for module in ("server.py", "event_bridge.py", "mail_channel.py"):
+            tree = ast.parse((pathlib.Path(__file__).parent / module).read_text(encoding="utf-8"))
+            names = [n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))]
+            self.assertEqual(sorted(names), sorted(set(names)), module)
+
+    def test_a_call_reaches_the_crm(self):
+        seen = []
+
+        def answer(request):
+            seen.append((request.method, request.url.path))
+            return httpx.Response(200, json={"ok": True})
+
+        real = httpx.Client
+        with mock.patch.object(server, "BASE", "http://crm"), mock.patch.object(server, "TOKEN", "t"), \
+                mock.patch.object(httpx, "Client", lambda **k: real(**{**k, "transport": httpx.MockTransport(answer)})):
+            self.assertEqual(server._get("/api/leads/"), {"ok": True})
+        self.assertEqual(seen, [("GET", "/api/leads/")])
+
+
+class Clients(unittest.TestCase):
+    KB = [{"id": "1", "title": "[KHÁCH THUÊ] Sell AI", "description": "Giá: A"},
+          {"id": "2", "title": "[Khách thuê]  Công ty B", "description": "Giá: B\n**Tên gửi thư:** Minh"},
+          {"id": "3", "title": "Ghi chú về [KHÁCH THUÊ]", "description": ""}]
+
+    def setUp(self):
+        self.field, self.posted = "", []
+
+        def get(path, params=None):
+            if path == "/api/cases/solutions/":
+                return {"results": self.KB}
+            if path == "/api/leads/":
+                return LEADS
+            return {"lead_obj": {"id": "l", "marketing_consent": "", "custom_fields": {"khach_thue": self.field}}}
+
+        def post(path, body):
+            self.posted.append((path, body))
+            return {"id": "new"}
+
+        for name, value in (("_get", get), ("_post", post)):
+            p = mock.patch.object(server, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_lead_decides_whose_facts_count(self):
+        for field, name in (("", "Sell AI"), ("công ty b", "Công ty B"), (" Sell  AI", "Sell AI")):
+            self.field = field
+            r = server.crm_get_client(lead_id="l")
+            self.assertEqual((r["client"], r["clients"]), (name, ["Sell AI", "Công ty B"]))
+        self.assertEqual(server.crm_get_client(name="Công ty B")["profile"], self.KB[1]["description"])
+        self.field = "Công ty C"
+        with self.assertRaisesRegex(ValueError, "Known: Sell AI, Công ty B"):
+            server.crm_get_client(lead_id="l")
+
+    def test_a_request_names_the_client_and_leaves_our_own_line_out(self):
+        rule = {"id": "r", "match_team": {"id": "t"}}
+        self.field = "Công ty B"
+        with mock.patch.object(server, "_approval_rule", return_value=rule), \
+                mock.patch.object(server, "_find_ticket_by_name", return_value=None), \
+                mock.patch.object(server, "_resolve_assignees", return_value=[]), \
+                mock.patch.object(server, "_approval_view", return_value={}):
+            server.crm_request_approval("send", "Trả lời — X", "Chào chị.\nTrân trọng\n\n— **Chờ duyệt trước khi gửi**\n",
+                                        lead_id="l", channel="zalo")
+        text = self.posted[0][1]["description"]
+        self.assertIn("Khách thuê: Công ty B\n", text)
+        self.assertEqual(server._read_document(text)["content"], "Chào chị.\nTrân trọng")
+
+    def test_two_profiles_of_one_name_stop_everything(self):
+        with mock.patch.object(self, "KB", [self.KB[0], {**self.KB[0], "id": "9"}]), self.assertRaises(ValueError):
+            server.crm_get_client()
+
+    def test_lines_of_a_profile(self):
+        self.assertEqual(server._client_line(self.KB[1]["description"], "Tên gửi thư"), "Minh")
+        self.assertEqual(server._client_line("Tên gửi thư:\nĐịa chỉ bưu chính: X", "Tên gửi thư"), "")
+
+    def test_only_a_person_changes_the_client_or_writes_a_profile(self):
+        with self.assertRaises(ValueError):
+            server.crm_update_lead("l", '{"custom_fields": {"khach_thue": "Công ty B"}}')
+        with self.assertRaises(ValueError):
+            server.crm_create_kb(title="[khách thuê] Công ty D", body="x")
+        with self.assertRaises(ValueError):
+            server.crm_create_lead(title="Z", client="Công ty D")
+        self.assertEqual(self.posted, [])
+        server.crm_create_lead(title="Z", client="công ty b")
+        self.assertEqual(self.posted[0][1]["custom_fields"], {"khach_thue": "Công ty B"})
 
 
 class ForBot(unittest.TestCase):
@@ -81,7 +174,7 @@ class ForBot(unittest.TestCase):
         source = open(server.__file__, encoding="utf-8").read()
         self.assertEqual(source.count("\n@mcp.tool()"), 0)
         tools = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
-        self.assertEqual(len(tools), 41)
+        self.assertEqual(len(tools), 42)
         self.assertIn("lead_id", tools["crm_get_lead"].inputSchema["properties"])
         for name in {*server._FULL_TEXT, *server._FULL_TEXT.values(), *server._CHOICES}:
             self.assertIn(name, tools)

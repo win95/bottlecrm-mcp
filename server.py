@@ -479,6 +479,7 @@ def _approval_view(row: dict[str, Any], description: str | None = None) -> dict[
         "requested_at": row["created_at"],
         "kind": doc.get("Loại"),
         "lead_id": doc.get("Lead"),
+        "client": doc.get("Khách thuê"),
         "followup_task_id": doc.get("Task [LIFE]"),
         "recipient": doc.get("Người nhận"),
         "channel": doc.get("Kênh"),
@@ -565,6 +566,56 @@ def _guard_lead(body: dict[str, Any]) -> None:
     fields = body.get("custom_fields")
     if fields is not None and (not isinstance(fields, dict) or set(_MEETING_FIELDS) & set(fields)):
         raise ValueError("Refused: use crm_set_meeting for the meeting fields. Nothing was written.")
+    if fields and _CLIENT_FIELD in fields:
+        raise ValueError(
+            "Refused: a person sets \"Khách thuê\" on the lead in the CRM; for a new lead use the client "
+            "argument of crm_create_lead. Nothing was written."
+        )
+
+
+# --- Whom we sell for --------------------------------------------------------------
+# Every company we sell for has one Knowledge base article, "[KHÁCH THUÊ] <name>",
+# which a person writes, and its leads carry that name in the field "Khách thuê"
+# (demo-sim/create_client_field.py). A lead without it belongs to our own company.
+_CLIENT_FIELD = "khach_thue"
+_CLIENT_ARTICLE = "[KHÁCH THUÊ]"
+_HOUSE = os.environ.get("BOTTLECRM_HOUSE_CLIENT", "Sell AI")
+
+
+def _clients() -> dict[str, dict[str, str]]:
+    """The profiles by name, spelling and case aside."""
+    found: dict[str, dict[str, str]] = {}
+    for row in _kb_rows(_get("/api/cases/solutions/", {"search": _CLIENT_ARTICLE, "limit": 100})):
+        title = str(row.get("title") or "").strip()
+        if not title.upper().startswith(_CLIENT_ARTICLE):
+            continue
+        name = title[len(_CLIENT_ARTICLE):].strip()
+        if _norm(name) in found:
+            raise ValueError(f"Two articles are called \"{title}\": a person must remove one")
+        found[_norm(name)] = {"name": name, "article_id": row["id"], "profile": row.get("description") or ""}
+    return found
+
+
+def _lead_client(lead: dict[str, Any]) -> str:
+    """What the lead's "Khách thuê" says; "" when nobody filled it in."""
+    return " ".join(str((lead.get("custom_fields") or {}).get(_CLIENT_FIELD) or "").split())
+
+
+def _client_profile(name: str) -> dict[str, str]:
+    """The profile of this company; of our own when name is empty."""
+    known = _clients()
+    if hit := known.get(_norm(name or _HOUSE)):
+        return hit
+    raise ValueError(
+        f"No client \"{name or _HOUSE}\": there is no article \"{_CLIENT_ARTICLE} {name or _HOUSE}\". "
+        f"Known: {', '.join(c['name'] for c in known.values()) or 'none'}. Do not guess; ask a person."
+    )
+
+
+def _client_line(profile: str, label: str) -> str:
+    """The value of a line such as "Tên gửi thư: Công ty A" in a profile."""
+    m = re.search(rf"^[ \t*-]*{re.escape(label)}[ \t*]*:[ \t*]*(.*)$", profile, re.I | re.M)
+    return m[1].strip() if m else ""
 
 
 def _lead_interactions(lead_id: str) -> list[dict[str, Any]]:
@@ -626,6 +677,23 @@ def crm_list_leads(
 def crm_get_lead(lead_id: str) -> Any:
     """Get one lead by UUID/id."""
     return _get(f"/api/leads/{lead_id}/")
+
+
+@tool()
+def crm_get_client(lead_id: str | None = None, name: str | None = None) -> Any:
+    """Whom we sell for: the profile of one client company ("khách thuê").
+
+    Read it before researching, writing or answering anything for a lead: what is
+    sold, to whom, the prices that may be told, the invitation and the signature all
+    come from this profile and from nowhere else. Never use one client's facts for
+    another client's lead.
+    lead_id: the client this lead belongs to. name: the client by its name. Neither:
+        our own company. "clients" lists the names of all of them.
+    """
+    if lead_id and not name:
+        name = _lead_client(_get(f"/api/leads/{lead_id}/")["lead_obj"])
+    client = _client_profile(name or "")
+    return {"client": client["name"], "profile": client["profile"], "clients": [c["name"] for c in _clients().values()]}
 
 
 @tool()
@@ -839,6 +907,8 @@ def crm_request_approval(
     """
     if kind not in _APPROVAL_KINDS:
         raise ValueError("kind must be one of: " + ", ".join(_APPROVAL_KINDS))
+    if kind in _MESSAGE_KINDS:  # the bots end their drafts with this line; it is not for the customer
+        content = re.sub(r"(?im)^\W*chờ duyệt trước khi gửi\W*$", "", content)
     if not content.strip():
         raise ValueError("content must hold what is to be approved")
     name = f"{_APPROVAL_TICKET} {' '.join(title.split()).removeprefix(_APPROVAL_TICKET).strip()}"
@@ -846,6 +916,7 @@ def crm_request_approval(
         raise ValueError(f"title is empty or too long: the ticket name has {len(name)} of 64 characters")
     if channel is not None and channel not in _CHANNELS:
         raise ValueError("channel must be one of: " + ", ".join(_CHANNELS))
+    client = None  # the person who approves sees for whom the message speaks
     if kind == "send":
         if not lead_id or not channel:
             raise ValueError("kind=send needs lead_id and channel")
@@ -857,6 +928,7 @@ def crm_request_approval(
                 "Refused: a first email must tell the reader how to stop them, e.g. \"If you'd rather not "
                 "hear from me, just reply 'stop'.\" / \"Nếu không muốn nhận email nữa, anh/chị trả lời 'dừng'.\""
             )
+        client = _client_profile(_lead_client(lead))["name"]
     if followup_task_id:
         step = crm_get_task(followup_task_id)["task"]
         if not str(step.get("title") or "").strip().upper().startswith("[LIFE]"):
@@ -867,6 +939,7 @@ def crm_request_approval(
         {
             "Loại": kind,
             "Lead": lead_id,
+            "Khách thuê": client,
             "Task [LIFE]": followup_task_id,
             "Người nhận": recipient or ("cần bổ sung" if kind == "send" else None),
             "Kênh": channel,
@@ -1274,6 +1347,7 @@ def crm_create_lead(
     description: str | None = None,
     dedupe: bool = True,
     extra_json: str | dict[str, Any] | None = None,
+    client: str | None = None,
 ) -> Any:
     """Create a lead in BottleCRM, skipping duplicates by default.
 
@@ -1291,6 +1365,10 @@ def crm_create_lead(
     extra_json: optional JSON object merged into the body (city, job_title,
         country as two letters, state, source_detail, source_ref, ...). Always give
         country, and state for the US: an email waits for the office hours there.
+
+    client: the company we sell for ("khách thuê"), as crm_get_client names it. Pass it
+        only when the person who gave the order named that company; the system then
+        works on the lead by itself.
 
     On success returns {"duplicate": false, "id": ..., "lead": <created lead>}.
     The new lead is created by the MCP token's user, so it is visible to it.
@@ -1340,6 +1418,8 @@ def crm_create_lead(
     if extra_json:
         body.update(_extra(extra_json))
     _guard_lead(body)
+    if client and client.strip():
+        body["custom_fields"] = {**(body.get("custom_fields") or {}), _CLIENT_FIELD: _client_profile(client)["name"]}
 
     try:
         created = _post("/api/leads/", body)
@@ -1749,6 +1829,8 @@ def crm_create_kb(
     """
     if not (title or "").strip():
         raise ValueError("title is required")
+    if title.strip().upper().startswith(_CLIENT_ARTICLE):
+        raise ValueError("Refused: a person writes the client profiles. Put a draft in a [HUMAN] task instead.")
     if dedupe:
         for row in _kb_rows(_get("/api/cases/solutions/", {"search": title.strip(), "limit": 50})):
             if _norm(row.get("title")) == _norm(title):

@@ -28,7 +28,7 @@ def lead(id, **more):
     return {
         "id": id, "title": "X", "source": "other", "created_by": {"email": eb.BOT_EMAIL}, "status": None, "phone": "+84",
         "email": None, "website": "https://x.vn", "industry": "ADVERTISING", "rating": "WARM", "is_sample": False,
-        "last_enquiry_at": None, **more,
+        "last_enquiry_at": None, "custom_fields": {"khach_thue": "Sell AI"}, **more,
     }
 
 
@@ -325,6 +325,8 @@ class Bridge(unittest.TestCase):
             ({"source": "web form", "created_by": None, "phone": None}, ("thin", 0)),
             ({"source": "web form"}, ("fit", 2)),  # a bot says so, that is not a customer
             ({"source": "email"}, ("skip", 0)), ({"title": "X [demo]"}, ("skip", 0)), ({"is_sample": True}, ("skip", 0)),
+            ({"custom_fields": {}}, ("unset", 0)), ({"custom_fields": None, "email": "a@b.vn"}, ("unset", 0)),
+            ({"custom_fields": {}, "last_enquiry_at": "2026-12-30T00:00:00Z"}, ("hot", 0)),
             ({"status": "in process"}, ("skip", 0)), ({"status": "assigned"}, ("fit", 2)),
         ):
             self.assertEqual(eb.grade(lead("a", **changes)), want, changes)
@@ -335,7 +337,7 @@ class Bridge(unittest.TestCase):
             ("l0", "[RESEARCH]"), ("l1", "[RESEARCH]"), ("l1", "[MKT]"),
             ("l2", "[RESEARCH]"), ("l2", "[MKT]"), ("l2", "[LIFE]"))])
         events, counts = eb.lead_plan()
-        self.assertEqual(counts, {"hot": 0, "fit": 117, "thin": 1})
+        self.assertEqual(counts, {"hot": 0, "fit": 117, "thin": 1, "unset": 0})
         self.assertEqual([(e["action"], e["bot"]) for e in events[:3]],
                          [("research", "Content"), ("mkt", eb.LIFECYCLE), ("lead", "Researcher")])
         self.assertEqual(len(events), 119)
@@ -396,6 +398,11 @@ class Bridge(unittest.TestCase):
             return {e["key"]: json.loads(e["data"])["score"] for e in self.store._all("SELECT * FROM event WHERE state='queued'")}
 
         self.assertEqual(poll(), {})  # what is there on the first read is only remembered
+        rows.append(lead("nobody", custom_fields={}))
+        self.assertEqual(poll(), {})
+        rows[-1]["custom_fields"] = {"khach_thue": "Công ty B"}  # a person fills it in: go
+        self.assertEqual(poll(), {"lead:nobody": 2})
+        rows.pop()
         rows += [lead("c"), lead("d", website=None)]
         self.assertEqual(poll(), {"lead:c": 2})
         rows[3]["email"], rows[4]["website"] = "a@b.vn", "https://d.vn"

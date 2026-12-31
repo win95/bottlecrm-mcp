@@ -210,12 +210,18 @@ class Flow(unittest.TestCase):
         self.shown = None
         self.lead = {"id": LEAD, "country": "VN", "marketing_consent": ""}
         self.others, self.contacts, self.spoke, self.stopped = [], [], [], []
+        self.articles = [
+            {"id": "k1", "title": "[KHÁCH THUÊ] Sell AI", "description": "Bán: dịch vụ"},
+            {"id": "k2", "title": "[KHÁCH THUÊ] Công ty B", "description": "Tên gửi thư: Minh - Công ty B\n- **Địa chỉ bưu chính:** 9 Phố Huế, Hà Nội"},
+        ]
 
         def get(path, params=None):
             if path.startswith("/api/leads/"):
                 return {"open_leads": {"open_leads": self.others}} if params else {"lead_obj": self.lead}
             if path == "/api/contacts/":
                 return {"contact_obj_list": self.contacts}
+            if path == "/api/cases/solutions/":
+                return {"results": self.articles}
             return {"cases_obj": {"description": self.shown or self.document()}}
 
         class Clock(datetime):
@@ -266,6 +272,35 @@ class Flow(unittest.TestCase):
         eb.collect(self.store, "approvals", eb.approval_events([self.view]), baseline=False)
         eb.run_direct(self.store)
         return self.store.event(f"approval:{self.view['approval_id']}:approved")
+
+    # clients
+    def test_a_clients_lead_hears_from_that_client(self):
+        self.lead["custom_fields"] = {"khach_thue": "công ty b"}
+        event = self.approve()  # signed with our own address
+        self.assertEqual(self.sent, [])
+        self.assertIn("9 Phố Huế, Hà Nội", event["result"])
+        self.view = {**self.view, "approval_id": str(uuid.uuid4()),
+                     "content": self.view["content"].replace("12 Phố", "9 Phố")}
+        self.approve()
+        self.assertEqual(self.sent[0]["From"].addresses[0].display_name, "Minh - Công ty B")
+
+    def test_the_acknowledgement_names_the_client(self):
+        self.lead["custom_fields"] = {"khach_thue": "Công ty B"}
+        self.take(sender=CUSTOMER)
+        eb.run_direct(self.store)
+        ack = next(m for m in self.sent if m["To"].addresses[0].addr_spec == CUSTOMER)
+        self.assertIn("Công ty B", ack.get_content())
+        self.assertNotIn("Công ty A", ack.get_content() + str(ack["From"]))
+
+    def test_nothing_goes_out_in_the_wrong_name(self):
+        for field, approved_for in (("Công ty C", None), ("Công ty B", "Sell AI"), ("", "Công ty B")):
+            self.lead["custom_fields"] = {"khach_thue": field}
+            self.view = {**self.view, "approval_id": str(uuid.uuid4()), "client": approved_for}
+            self.assertIn("not sent", self.approve()["result"], (field, approved_for))
+        self.lead["custom_fields"] = {"khach_thue": "Công ty C"}
+        self.assertIn("customer mail", self.take(sender=CUSTOMER))  # still in the CRM, and a bot still answers
+        eb.run_direct(self.store)
+        self.assertFalse([m for m in self.sent if m["To"].addresses[0].addr_spec == CUSTOMER])
 
     # approved mail
     def test_approved_mail_goes_out_once_word_for_word(self):
