@@ -163,6 +163,11 @@ ACK = (
     "Đây là thư xác nhận tự động. Nếu không muốn nhận email từ chúng tôi, anh/chị trả lời "
     "\"không nhận email nữa\".\n\nTrân trọng,\n{sender}"
 )
+ACK_EN = (
+    "Hello,\n\nThank you for writing to {company}. We have received your email and will reply soon.\n\n"
+    "This is an automatic confirmation. If you'd rather not hear from us, just reply \"stop\".\n\n"
+    "Best regards,\n{sender}"
+)
 PROMPTS = {
     "mail": (
         "[EVENT từ CRM] Khách vừa gửi email: interaction_id={interaction_id}, lead_id={lead_id}. "
@@ -959,14 +964,23 @@ def take_customer_mail(store: Store, cfg: mail_channel.Config, key: str, mail: m
         f"reply:{interaction}", "mail", LIFECYCLE, interaction_id=interaction, lead_id=lead, short=str(interaction)[:4],
     ))
     if mail.verified and not stopped and not (known and time.time() - known["at"] < ACK_AGAIN):
-        name = cfg.company or cfg.name or "Chúng tôi"
         store.add(_event(
             f"ack:{key}", "ack", None, to=mail.sender, subject=re_subject(mail.subject), reply_to=mail.message_id,
-            lead_id=lead, text=ACK.format(company=name, sender=cfg.name or name),
+            lead_id=lead, text=ack_text(cfg, words or mail.subject),
         ))
     result = f"customer mail on lead {lead}" + (", asked for no more mail" if stopped else "")
     store.mail_seen(key, mail, result, lead, new_lead)
     return result
+
+
+def ack_text(cfg: mail_channel.Config, words: str) -> str:
+    """"We received your email", in the customer's language; in both when unsure."""
+    def fill(text: str, us: str) -> str:
+        name = cfg.company or cfg.name or us
+        return text.format(company=name, sender=cfg.name or name)
+
+    vi, en = fill(ACK, "Chúng tôi"), fill(ACK_EN, "our team")
+    return {"vi": vi, "en": en}.get(mail_channel.language(words), f"{en}\n\n---\n\n{vi}")
 
 
 def asks_to_stop(mail: mail_channel.Mail) -> bool:

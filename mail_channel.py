@@ -24,6 +24,7 @@ import os
 import re
 import smtplib
 import ssl
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from email import message_from_bytes, policy
@@ -213,6 +214,28 @@ def new_words(text: str) -> str:
         if not line.startswith(">"):
             kept.append(line)
     return "\n".join(kept).strip() or text
+
+
+# Letters that only Vietnamese has, and English words that are not Vietnamese
+# words typed without accents ("the", "can", "to", "me" and "in" are).
+_VIETNAMESE = re.compile(r"\w*[ăđơưẠ-ỹ]\w*", re.IGNORECASE)
+_ENGLISH = frozenset(
+    "and are at been could does for from have hello how interested is it know like more our please thank thanks "
+    "that this we what when with would yes you your".split()
+)
+
+# Vietnamese mails often end in English: "Thanks and best regards".
+_SIGN_OFF = re.compile(r"^\W*(many thanks|thanks?|best|kind|warm|regards|sincerely|cheers)\b.{0,40}$", re.IGNORECASE | re.MULTILINE)
+
+
+def language(text: str) -> str | None:
+    """"vi", "en", or None when it is not clear."""
+    text = _SIGN_OFF.sub("", unicodedata.normalize("NFC", text))
+    vietnamese = len(_VIETNAMESE.findall(text))
+    english = len(_ENGLISH.intersection(re.findall(r"[a-z]+", text.lower())))
+    if english >= 2 and english > vietnamese:
+        return "en"
+    return "vi" if vietnamese else None
 
 
 _OPT_OUT = re.compile(
