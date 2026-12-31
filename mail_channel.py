@@ -1,12 +1,12 @@
-"""The agent team's mailbox (Gmail), used by event_bridge.py only.
+"""The agent team's mailbox (Gmail, or any IMAP/SMTP host), used by event_bridge.py only.
 
 No bot can read the password or send a mail: this fixed code does, and only
  - an email a person approved in the CRM, word for word;
  - the result of an order, to the person on the allow list who gave it;
  - a fixed "we received your mail" to a customer who wrote.
 
-Incoming mail is an order only when its sender is on the allow list AND Gmail
-verified that sender. Anything else is a customer's words: kept as data in the
+Incoming mail is an order only when its sender is on the allow list AND the
+mail server verified that sender. Anything else is a customer's words: kept as data in the
 CRM, never put in a prompt.
 
 Settings are read again on every use, so MAIL_MODE=off stops it at once.
@@ -20,12 +20,13 @@ from __future__ import annotations
 
 import html
 import imaplib
+import logging
 import os
 import re
 import smtplib
 import ssl
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from email import message_from_bytes, policy
 from email.headerregistry import Address
@@ -33,10 +34,12 @@ from email.message import EmailMessage
 from email.utils import getaddresses, make_msgid
 from zoneinfo import ZoneInfo
 
+log = logging.getLogger("mail")
 SETTINGS = os.environ.get("MAIL_SETTINGS", "/run/secrets/agent-mail/gmail.env")
-IMAP_HOST, SMTP_HOST = "imap.gmail.com", "smtp.gmail.com"
-# What Gmail calls itself in the verdict it puts on top of each incoming mail.
-VERIFIER = "mx.google.com"
+# Without MAIL_HOST: Gmail, and what it calls itself in the verdict that it puts on
+# top of each incoming mail. For another host MAIL_VERIFIER names that; without it
+# no sender counts as verified. `mail-check` shows the name.
+GMAIL = ("imap.gmail.com", "smtp.gmail.com", "mx.google.com")
 FETCH_BYTES = 2_000_000  # enough for any text; attachments stay in the mailbox
 TIMEOUT = 30
 
@@ -67,12 +70,24 @@ class Config:
     allowed: frozenset[str]
     per_day: int
     postal: str = ""  # the sender's postal address, which US law wants in every mail
+    imap: str = GMAIL[0]
+    smtp: str = GMAIL[1]
+    verifier: str = GMAIL[2]
+    missing: tuple[str, ...] = ()  # what is not filled in yet, which keeps the mailbox off
+    notify: tuple[str, ...] = ()  # told when a customer writes and when something waits for approval
+
+    @property
+    def gmail(self) -> bool:
+        return self.imap == GMAIL[0]
 
     @property
     def on(self) -> bool:
         return self.mode in ("test", "live")
 
 
+NEEDED = ("MAIL_ADDRESS", "MAIL_APP_PASSWORD")
+# A customer sees the names and the address, and somebody has to be told of what comes in.
+NEEDED_LIVE = (*NEEDED, "MAIL_FROM_NAME", "MAIL_COMPANY", "MAIL_POSTAL_ADDRESS", "MAIL_ALLOWED")
 OFF = Config("off", "", "", "", "", frozenset(), 0)
 
 
@@ -89,16 +104,25 @@ def config(path: str | None = None) -> Config:
             values[name.strip()] = value.strip().strip("\"'")
     mode = values.get("MAIL_MODE", "off").lower()
     address = values.get("MAIL_ADDRESS", "").lower()
-    # Google shows an app password in groups of four.
-    password = values.get("MAIL_APP_PASSWORD", "").replace(" ", "")
-    if mode not in ("test", "live") or not address or not password:
+    host = values.get("MAIL_HOST", "").lower()
+    imap, smtp, verifier = (host, host, values.get("MAIL_VERIFIER", "").lower()) if host else GMAIL
+    password = values.get("MAIL_APP_PASSWORD", "")
+    if not host:
+        password = password.replace(" ", "")  # Google shows an app password in groups of four
+    if mode not in ("test", "live"):
         return OFF
+    if missing := tuple(n for n in (NEEDED_LIVE if mode == "live" else NEEDED) if not values.get(n)):
+        return replace(OFF, missing=missing)
     allowed = {a.strip().lower() for a in values.get("MAIL_ALLOWED", "").split(",")}
+    allowed = frozenset(a for a in allowed if is_address(a) and a != address)
     per_day = values.get("MAIL_MAX_PER_DAY", "")
+    told = values.get("MAIL_NOTIFY", "").lower()  # empty: everyone on the allow list; "none": nobody
+    notify = {a.strip() for a in told.split(",")} if told else allowed
     return Config(
         mode, address, password, values.get("MAIL_FROM_NAME", ""), values.get("MAIL_COMPANY", ""),
-        frozenset(a for a in allowed if is_address(a) and a != address),
+        allowed,
         int(per_day) if per_day.isdigit() else 20, values.get("MAIL_POSTAL_ADDRESS", ""),
+        imap, smtp, verifier, notify=tuple(sorted(a for a in notify if is_address(a))),
     )
 
 
@@ -122,7 +146,7 @@ class Mail:
     attachments: list[str]
 
 
-def parse(raw: bytes) -> Mail:
+def parse(raw: bytes, verifier: str = GMAIL[2]) -> Mail:
     msg = message_from_bytes(raw, policy=policy.default)
     senders = getaddresses([str(h) for h in msg.get_all("From", [])])
     name, sender = senders[0] if len(senders) == 1 else ("", "")
@@ -135,24 +159,24 @@ def parse(raw: bytes) -> Mail:
         subject=" ".join(str(msg.get("Subject", "")).split())[:200],
         text=_text(msg),
         references=re.findall(r"<[^<>\s]+>", refs),
-        verified=bool(sender) and _verified(msg, sender),
+        verified=bool(sender) and _verified(msg, sender, verifier),
         automatic=_automatic(msg, sender),
         attachments=[str(p.get_filename())[:80] for p in msg.iter_attachments() if p.get_filename()][:10]
         if msg.is_multipart() else [],
     )
 
 
-def _verified(msg: EmailMessage, sender: str) -> bool:
-    """Whether Gmail found that the From domain itself vouches for this mail.
+def _verified(msg: EmailMessage, sender: str, verifier: str) -> bool:
+    """Whether our mail server found that the From domain itself vouches for this mail.
 
-    Only the topmost verdict counts: Gmail adds its own above whatever the mail
+    Only the topmost verdict counts: the server adds its own above whatever the mail
     already carried, and a sender can write any header below it.
     """
     verdicts = msg.get_all("Authentication-Results", [])
     if not verdicts:
         return False
     who, _, results = " ".join(str(verdicts[0]).split()).partition(";")
-    if who.strip().lower() != VERIFIER:
+    if not verifier or who.strip().lower() != verifier:
         return False
     domain = sender.rpartition("@")[2]
     # Comments and quoted strings can hold text the sender chose.
@@ -264,7 +288,7 @@ def unread_after(cfg: Config, validity: str | None, last: int) -> tuple[str, int
     """(validity, highest uid, new mails). The first look at a mailbox, or at one
     that was rebuilt, returns no mail: what is already there is not ours to handle.
     Reads without marking anything as read."""
-    box = imaplib.IMAP4_SSL(IMAP_HOST, ssl_context=ssl.create_default_context(), timeout=TIMEOUT)
+    box = imaplib.IMAP4_SSL(cfg.imap, ssl_context=ssl.create_default_context(), timeout=TIMEOUT)
     try:
         box.login(cfg.address, cfg.password)
         box.select("INBOX", readonly=True)
@@ -344,14 +368,16 @@ def next_open(where: tuple[str, ...], now: datetime) -> datetime:
 _BLANK = re.compile(r"\[(?!(?:QC|AD|DEMO)\])[^\]\[\n]{2,60}\](?!\()|\{\{|cần bổ sung", re.IGNORECASE)
 
 
-def check(cfg: Config, to: str, text: str) -> None:
+def check(cfg: Config, to: str, text: str, notice: bool = False) -> None:
+    """A notice may go to the mailbox itself, for people who read it there."""
     if not cfg.on:
         raise Refused("hộp thư của hệ thống đang tắt")
     if not is_address(to):
         raise Refused("người nhận không phải một địa chỉ email")
-    if to.lower() == cfg.address:
+    own = to.lower() == cfg.address
+    if own and not notice:
         raise Refused("người nhận là chính hộp thư của hệ thống")
-    if cfg.mode == "test" and to.lower() not in cfg.allowed:
+    if cfg.mode == "test" and not own and to.lower() not in cfg.allowed:
         raise Refused("đang ở chế độ thử, chỉ gửi tới địa chỉ trong danh sách cho phép")
     if not text.strip():
         raise Refused("thư không có nội dung")
@@ -402,16 +428,16 @@ def new_id(cfg: Config) -> str:
 
 
 def transmit(cfg: Config, msg: EmailMessage) -> None:
-    """Hand one mail to Gmail. Any other exception than Unsure means it did not go."""
-    smtp = smtplib.SMTP_SSL(SMTP_HOST, 465, timeout=TIMEOUT, context=ssl.create_default_context())
+    """Hand one mail to the mail server. Any other exception than Unsure means it did not go."""
+    smtp = smtplib.SMTP_SSL(cfg.smtp, 465, timeout=TIMEOUT, context=ssl.create_default_context())
     try:
         smtp.login(cfg.address, cfg.password)
         code, answer = smtp.mail(cfg.address)
         if code != 250:
-            raise RuntimeError(f"Gmail refused the sender: {code} {answer[:200]!r}")
+            raise RuntimeError(f"mail server refused the sender: {code} {answer[:200]!r}")
         code, answer = smtp.rcpt(str(msg["To"].addresses[0].addr_spec))
         if code not in (250, 251):
-            raise Refused(f"Gmail không nhận người nhận này ({code})") if code >= 500 else RuntimeError(f"rcpt {code}")
+            raise Refused(f"máy chủ thư không nhận người nhận này ({code})") if code >= 500 else RuntimeError(f"rcpt {code}")
         try:
             code, answer = smtp.data(msg.as_bytes())
         except smtplib.SMTPDataError:
@@ -419,14 +445,51 @@ def transmit(cfg: Config, msg: EmailMessage) -> None:
         except (OSError, smtplib.SMTPException) as exc:
             raise Unsure(str(exc)) from exc
         if code != 250:
-            raise RuntimeError(f"Gmail refused the mail: {code} {answer[:200]!r}")
+            raise RuntimeError(f"mail server refused the mail: {code} {answer[:200]!r}")
     finally:
         smtp.close()
+    if not cfg.gmail:  # Gmail does this itself
+        _keep_copy(cfg, msg)
+
+
+def _keep_copy(cfg: Config, msg: EmailMessage) -> None:
+    """Put a sent mail in the Sent folder. It has gone out: nothing here may fail."""
+    try:
+        with imaplib.IMAP4_SSL(cfg.imap, ssl_context=ssl.create_default_context(), timeout=TIMEOUT) as box:
+            box.login(cfg.address, cfg.password)
+            if folder := _sent_folder(box):
+                box.append(folder, r"(\Seen)", None, msg.as_bytes())
+    except Exception as exc:
+        log.warning("no copy in the Sent folder: %s", exc)
+
+
+def _sent_folder(box: imaplib.IMAP4) -> str | None:
+    """Its name as the server writes it, quotes included."""
+    for line in box.list()[1]:
+        found = re.match(rb'\(([^)]*)\) (?:"[^"]*"|NIL) (.+)$', line if isinstance(line, bytes) else b"")
+        if found and rb"\sent" in found[1].lower().split():
+            return found[2].decode()
+    return None
+
+
+def look_around(cfg: Config) -> tuple[str | None, list[str]]:
+    """The Sent folder, and for the latest mails who wrote the topmost verdict."""
+    with imaplib.IMAP4_SSL(cfg.imap, ssl_context=ssl.create_default_context(), timeout=TIMEOUT) as box:
+        box.login(cfg.address, cfg.password)
+        sent = _sent_folder(box)
+        box.select("INBOX", readonly=True)
+        names = []
+        for uid in box.uid("SEARCH", None, "ALL")[1][0].split()[-5:]:
+            answer = box.uid("FETCH", uid.decode(), "(BODY.PEEK[HEADER])")[1]
+            raw = next((x[1] for x in answer if isinstance(x, tuple)), b"")
+            verdicts = message_from_bytes(raw, policy=policy.default).get_all("Authentication-Results", [])
+            names.append(str(verdicts[0]).partition(";")[0].strip() if verdicts else "(none)")
+        return sent, names
 
 
 def try_login(cfg: Config) -> None:
-    """Raises when Gmail refuses this address and password. Sends nothing."""
+    """Raises when the mail server refuses this address and password. Sends nothing."""
     unread_after(cfg, None, 0)
-    with smtplib.SMTP_SSL(SMTP_HOST, 465, timeout=TIMEOUT, context=ssl.create_default_context()) as smtp:
+    with smtplib.SMTP_SSL(cfg.smtp, 465, timeout=TIMEOUT, context=ssl.create_default_context()) as smtp:
         smtp.login(cfg.address, cfg.password)
 

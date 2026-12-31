@@ -24,7 +24,7 @@ exception is an order, whose text comes from a verified person on the allow list
     event_bridge.py            run
     event_bridge.py status     recent events
     event_bridge.py health     exit 1 when the CRM has not been read lately
-    event_bridge.py mail-check try the Gmail address and password; sends nothing
+    event_bridge.py mail-check try the mailbox address and password; sends nothing
     event_bridge.py stop WHO   never mail WHO: an address, or @company.com for all of it
     event_bridge.py allow WHO  undo that, when the customer asks to hear from us again
     event_bridge.py stops      who is never mailed
@@ -89,8 +89,11 @@ TZ = ZoneInfo(os.environ.get("BRIDGE_TZ", "Asia/Ho_Chi_Minh"))
 FOLLOWUP_GAP = timedelta(days=3)  # between two messages to one lead, also when the first went out late
 
 MAIL_POLL = 60  # seconds between looks at the mailbox
-MAIL_REFUSED_WAIT = 900  # after Gmail refused the login: more tries would lock the account
+MAIL_REFUSED_WAIT = 900  # after the mail server refused the login: more tries would lock the account
 NEW_LEADS_PER_DAY = 10  # made from mail; a flood of strangers waits for a person
+NOTICES_PER_DAY = 50  # to our own people, apart from MAIL_MAX_PER_DAY
+APPROVALS_URL = os.environ.get("BRIDGE_APPROVALS_URL", "http://localhost:5181/tickets/approvals")
+NEEDS_PERSON = "NEEDS A PERSON: "
 ACK_AGAIN = 7 * 86400  # one "we received your mail" per customer in this time
 
 SLOW_POLL = 30  # seconds between reads of everything but approvals
@@ -401,7 +404,13 @@ class Store:
         return rows[0]["lead"] if rows else None
 
     def mails_today(self) -> int:
-        return self._all("SELECT count(*) AS n FROM mail_out WHERE at>?", time.time() - 86400)[0]["n"]
+        """Without the notices to our own people."""
+        return self._all(
+            "SELECT count(*) AS n FROM mail_out WHERE at>? AND key NOT LIKE 'notice:%'", time.time() - 86400)[0]["n"]
+
+    def notices_today(self) -> int:
+        return self._all(
+            "SELECT count(*) AS n FROM event WHERE seen>? AND action='notice'", time.time() - 86400)[0]["n"]
 
     def stop_mail(self, address: str) -> None:
         self._run("INSERT OR IGNORE INTO mail_stop VALUES (?,?)", address, time.time())
@@ -651,7 +660,7 @@ def is_stale(event: dict[str, Any], data: dict[str, Any]) -> bool:
 
 
 def handle_direct(store: Store, event: dict[str, Any], data: dict[str, Any]) -> str:
-    if event["action"] in ("ack", "answer"):
+    if event["action"] in ("ack", "answer", "notice"):
         return send_plain(store, event, data)
     ticket = data["ticket_id"]
     if event["action"] == "pending":
@@ -662,6 +671,13 @@ def handle_direct(store: Store, event: dict[str, Any], data: dict[str, Any]) -> 
             except Refused as exc:
                 text += f" CHƯA NÊN DUYỆT: hệ thống sẽ không gửi được thư này vì {exc}. Từ chối kèm lý do này để bot sửa."
         note(ticket, text)
+        warning = text.partition(" CHƯA NÊN DUYỆT: ")[2]
+        tell(
+            store, event["key"], f"Chờ duyệt: {view.get('ticket') or ticket}",
+            (f"CHƯA NÊN DUYỆT: {warning}\n\n" if warning else "")
+            + f"Gửi tới: {view.get('recipient') or 'chưa có'} ({view.get('channel') or view.get('kind')})\n"
+            + f"Tiêu đề: {view.get('subject') or '-'}\n\n{view.get('content') or ''}",
+        )
         return "notified"
     if event["action"] == "approved":
         view = server.crm_check_approval(ticket)
@@ -707,7 +723,7 @@ def run_direct(store: Store) -> None:
                 report(data, f"Chưa gửi email này: {exc}. Hệ thống tự gửi khi đủ điều kiện, không cần gửi tay.", mention=False)
         except Unsure as exc:
             store.update(event["key"], state="needs_human", result=f"may have been sent: {exc}"[:500])
-            report(data, "Không chắc email đã đi chưa vì mất kết nối giữa chừng. Kiểm tra mục Đã gửi của Gmail: có rồi "
+            report(data, "Không chắc email đã đi chưa vì mất kết nối giữa chừng. Kiểm tra mục Đã gửi hoặc nhật ký gửi của hộp thư: có rồi "
                          "thì đóng ticket, chưa có thì gửi tay rồi đóng ticket.")
         except Exception as exc:
             retry(store, event, data, exc)
@@ -749,7 +765,7 @@ def deliver(
     customer: bool = False, lead: str | None = None, ticket: str | None = None, automatic: bool = False,
     first: bool = False,
 ) -> bool:
-    """Send one mail, once: the key is claimed before Gmail hears of it. False when
+    """Send one mail, once: the key is claimed before the mail server hears of it. False when
     it had already gone out."""
     cfg = mail_channel.config()
     before = store.sent_mail(key)
@@ -757,8 +773,9 @@ def deliver(
         return False
     if before:  # stopped, or cut off, halfway through an earlier try
         raise Unsure("an earlier try was cut off")
-    mail_channel.check(cfg, to, text)
-    if store.mails_today() >= cfg.per_day:
+    notice = key.startswith("notice:")
+    mail_channel.check(cfg, to, text, notice)
+    if store.mails_today() >= cfg.per_day and not notice:
         raise Later(f"đã đủ {cfg.per_day} email trong 24 giờ qua")
     message_id = mail_channel.new_id(cfg)
     msg = mail_channel.compose(cfg, to, subject, text, message_id, reply_to, automatic, first)
@@ -880,6 +897,18 @@ def send_plain(store: Store, event: dict[str, Any], data: dict[str, Any]) -> str
     return f"mail sent to {data['to']}"
 
 
+def tell(store: Store, key: str, subject: str, text: str) -> None:
+    """Mail the people who run this: something happened that needs them."""
+    cfg = mail_channel.config()
+    if not cfg.on or store.notices_today() >= NOTICES_PER_DAY:
+        return
+    for to in cfg.notify:
+        store.add(_event(
+            f"notice:{key}:{to}", "notice", None, to=to, subject=f"[CRM] {' '.join(subject.split())}"[:150], reply_to=None,
+            text=f"{text[:3000]}\n\n--\nDuyệt trong CRM: {APPROVALS_URL}\nTrả lời thư này không được tính là duyệt.",
+        ))
+
+
 def re_subject(subject: str) -> str:
     return subject if subject.lower().startswith("re:") else f"Re: {subject or '(không có tiêu đề)'}"
 
@@ -936,10 +965,10 @@ def take_customer_mail(store: Store, cfg: mail_channel.Config, key: str, mail: m
     new_lead = not lead
     if new_lead:
         if not mail.verified:
-            store.mail_seen(key, mail, "NEEDS A PERSON: unknown sender Gmail could not verify")
+            needs_person(store, key, mail, "unknown sender, not verified by the mail server")
             return "unverified stranger"
         if store.new_leads_today() >= NEW_LEADS_PER_DAY:
-            store.mail_seen(key, mail, "NEEDS A PERSON: too many new senders today")
+            needs_person(store, key, mail, "too many new senders today")
             return "too many new leads"
         made = server.crm_create_lead(
             title=("[DEMO] " if demo else "") + (mail.name or mail.sender), email=mail.sender, source="email",
@@ -950,7 +979,7 @@ def take_customer_mail(store: Store, cfg: mail_channel.Config, key: str, mail: m
             lead = hit[1]["id"]  # the CRM does not always answer with the id
         if not lead:
             raise RuntimeError(f"no lead for {mail.sender}: {str(made)[:200]}")
-    body = f"Từ: {mail.sender}{'' if mail.verified else ' (Gmail chưa xác minh được người gửi)'}\n\n{words}"
+    body = f"Từ: {mail.sender}{'' if mail.verified else ' (máy chủ thư chưa xác minh được người gửi)'}\n\n{words}"
     if mail.attachments:
         body += f"\n\nTệp đính kèm, xem trong hộp thư: {', '.join(mail.attachments)}"
     logged = server.crm_log_reply(lead, "email", f"{body}\n\n[mail:{key}]", mail.subject)
@@ -968,6 +997,8 @@ def take_customer_mail(store: Store, cfg: mail_channel.Config, key: str, mail: m
             f"ack:{key}", "ack", None, to=mail.sender, subject=re_subject(mail.subject), reply_to=mail.message_id,
             lead_id=lead, text=ack_text(cfg, words or mail.subject),
         ))
+    what = "xin dừng nhận thư, hệ thống đã chặn" if stopped else "vừa viết tới, bot đang soạn trả lời để xin duyệt"
+    tell(store, f"mail:{key}", f"Khách {mail.name or mail.sender} {what}", f"Từ: {mail.sender}\nTiêu đề: {mail.subject}\n\n{words}")
     result = f"customer mail on lead {lead}" + (", asked for no more mail" if stopped else "")
     store.mail_seen(key, mail, result, lead, new_lead)
     return result
@@ -992,7 +1023,8 @@ def take_mail(store: Store, cfg: mail_channel.Config, key: str, mail: mail_chann
     """Decide what one incoming mail is, and queue what follows from it."""
     ours = store.sent_as(mail.references) if mail.references else None
     staff = mail.sender in cfg.allowed
-    if mail.sender and not staff and asks_to_stop(mail):
+    # Our own notices quote customers, also those who ask to stop.
+    if mail.sender and mail.sender != cfg.address and not staff and asks_to_stop(mail):
         store.stop_mail(mail.sender)  # whatever else this mail is taken for
     if not mail.sender or mail.sender == cfg.address or mail.automatic:
         if ours and ours["ticket"] and mail.sender.startswith(("mailer-daemon@", "postmaster@")):
@@ -1001,7 +1033,7 @@ def take_mail(store: Store, cfg: mail_channel.Config, key: str, mail: mail_chann
         else:
             result = "automatic mail, ignored"
     elif staff and not mail.verified:
-        result = "NEEDS A PERSON: claims to be on the allow list, but Gmail could not verify it"
+        result = "NEEDS A PERSON: claims to be on the allow list, but the mail server did not verify it"
     elif staff and not (ours and ours["customer"]) and not (
         cfg.mode == "test" and re.match(r"(?i)\s*\[kh[áa]ch\]", mail.subject)
     ):
@@ -1010,8 +1042,17 @@ def take_mail(store: Store, cfg: mail_channel.Config, key: str, mail: mail_chann
         result = "left alone: test mode"
     else:
         return take_customer_mail(store, cfg, key, mail, ours and ours["lead"])
-    store.mail_seen(key, mail, result)
+    if result.startswith(NEEDS_PERSON):
+        needs_person(store, key, mail, result.removeprefix(NEEDS_PERSON))
+    else:
+        store.mail_seen(key, mail, result)
     return result
+
+
+def needs_person(store: Store, key: str, mail: mail_channel.Mail, why: str) -> None:
+    store.mail_seen(key, mail, f"{NEEDS_PERSON}{why}"[:500])
+    tell(store, f"mail:{key}", f"Cần người xem thư: {mail.subject or mail.sender or key}",
+         f"Hệ thống không tự xử lý thư này ({why}). Mở hộp thư để đọc.\n\nTừ: {mail.sender or 'không rõ'}\nTiêu đề: {mail.subject}")
 
 
 def read_mail(store: Store) -> None:
@@ -1028,7 +1069,7 @@ def read_mail(store: Store) -> None:
     for uid, raw in mails:
         key = f"{validity}-{uid}"
         try:
-            result = take_mail(store, cfg, key, mail_channel.parse(raw))
+            result = take_mail(store, cfg, key, mail_channel.parse(raw, cfg.verifier))
         except Exception as exc:
             if time.time() - float(store.meta("last_poll") or 0) > STALE_AFTER / 2:
                 raise  # the CRM is down, which says nothing about this mail
@@ -1037,7 +1078,7 @@ def read_mail(store: Store) -> None:
             if tries < MAX_ATTEMPTS:
                 raise  # this mail and those after it wait
             blank = mail_channel.Mail("", "?", "", "", "", [], False, False, [])
-            store.mail_seen(key, blank, f"NEEDS A PERSON: {exc}"[:500])
+            needs_person(store, key, blank, str(exc))
             result = "given up"
         store.set_meta("mail_tries", 0)
         store.set_meta("mail_uid", uid)
@@ -1257,7 +1298,7 @@ def status(store: Store) -> None:
         for m in store._all("SELECT * FROM mail_in ORDER BY at DESC LIMIT 5"):
             print(f"  from {m['sender']}: {m['subject'][:50]!r} -> {m['result'][:110]}")
     else:
-        print("mail: off")
+        print(f"mail: off{', not filled in: ' + ', '.join(cfg.missing) if cfg.missing else ''}")
     for e in store.recent(20):
         when = time.strftime("%m-%d %H:%M:%S", time.localtime(e["updated"]))
         print(f"{when}  {e['state']:<11} {e['bot'] or 'bridge':<18} {e['key']}  {' '.join(e['result'].split())[:120]}")
@@ -1274,14 +1315,19 @@ def main() -> int:
     if command == "mail-check":
         cfg = mail_channel.config()
         if not cfg.on:
-            print("mail is off: MAIL_MODE, MAIL_ADDRESS or MAIL_APP_PASSWORD is not filled in")
+            print(f"mail is off: {', '.join(cfg.missing) + ' not filled in' if cfg.missing else 'MAIL_MODE is off'}")
             return 1
         try:
             mail_channel.try_login(cfg)
         except Exception as exc:
-            print(f"Gmail refused: {type(exc).__name__}: {str(exc)[:300]}")
+            print(f"{cfg.imap} refused: {type(exc).__name__}: {str(exc)[:300]}")
             return 1
-        print(f"Gmail accepts {cfg.address}. Mode {cfg.mode}, {len(cfg.allowed)} on the allow list, name {cfg.name!r}, company {cfg.company!r}")
+        print(f"{cfg.imap} accepts {cfg.address}. Mode {cfg.mode}, {len(cfg.allowed)} on the allow list, name {cfg.name!r}, company {cfg.company!r}")
+        if not cfg.gmail:
+            sent, names = mail_channel.look_around(cfg)
+            print(f"Sent folder: {sent or 'not found, no copies are kept'}")
+            print(f"latest mails were checked by: {', '.join(names) or 'no mail yet'}; MAIL_VERIFIER is {cfg.verifier!r}"
+                  + ("" if cfg.verifier else ": no sender counts as verified, so no orders are taken"))
         return 0
     if command == "stops":
         for row in store._all("SELECT * FROM mail_stop ORDER BY at DESC"):

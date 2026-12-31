@@ -12,6 +12,8 @@ from zoneinfo import ZoneInfo
 import event_bridge as eb
 import mail_channel as mc
 
+READ_CONFIG = mc.config  # the flow tests put their own settings in its place
+
 T, A, LEAD = (str(uuid.uuid4()) for _ in range(3))
 BOSS, BOX, CUSTOMER = "boss@company.vn", "agents@gmail.com", "lan@khach.vn"
 POSTAL = "12 Phố Huế, Hà Nội"
@@ -55,6 +57,34 @@ class Reading(unittest.TestCase):
         self.assertFalse(mc.parse(two).verified)
         both = raw().replace(b"\r\nTo:", b"\r\nFrom: x@evil.com\r\nTo:")
         self.assertEqual(mc.parse(both).sender, "")
+
+    def test_another_mail_host(self):
+        def settings(more):
+            with tempfile.NamedTemporaryFile("w", suffix=".env") as f:
+                f.write(f"MAIL_MODE=test\nMAIL_ADDRESS={BOX}\nMAIL_APP_PASSWORD=ab cd\n{more}")
+                f.flush()
+                return mc.config(f.name)
+
+        gmail, other = settings(""), settings("MAIL_HOST=mail.host.vn\nMAIL_VERIFIER=gw.host.vn\n")
+        self.assertEqual((gmail.imap, gmail.smtp, gmail.verifier, gmail.password), (*mc.GMAIL, "abcd"))
+        self.assertEqual((other.imap, other.smtp, other.verifier, other.password), ("mail.host.vn", "mail.host.vn", "gw.host.vn", "ab cd"))
+        theirs = raw(auth=verdict(BOSS).replace("mx.google.com", "gw.host.vn"))
+        self.assertTrue(mc.parse(theirs, other.verifier).verified)
+        self.assertFalse(mc.parse(raw(), other.verifier).verified)  # Gmail's name means nothing here
+        for unset in (theirs, raw(), raw(auth="; dmarc=pass header.from=company.vn")):
+            self.assertFalse(mc.parse(unset, settings("MAIL_HOST=mail.host.vn\n").verifier).verified)
+
+    def test_copy_in_the_sent_folder_never_fails_a_sent_mail(self):
+        cfg = mc.Config("live", BOX, "pw", "", "", frozenset(), 20, POSTAL, "mail.host.vn", "mail.host.vn", "")
+        msg = mc.compose(cfg, CUSTOMER, "S", "T", mc.new_id(cfg))
+        box = mock.MagicMock()
+        box.__enter__.return_value = box
+        box.list.return_value = ("OK", [rb'(\HasNoChildren) "/" "INBOX"', rb'(\HasNoChildren \Sent) "/" "Th&AbA- g&HudR-i"'])
+        with mock.patch.object(mc.imaplib, "IMAP4_SSL", return_value=box):
+            mc._keep_copy(cfg, msg)
+        self.assertEqual(box.append.call_args.args[0], '"Th&AbA- g&HudR-i"')
+        with mock.patch.object(mc.imaplib, "IMAP4_SSL", side_effect=OSError("down")), self.assertLogs("mail"):
+            mc._keep_copy(cfg, msg)
 
     def test_automatic_mail(self):
         self.assertFalse(mc.parse(raw()).automatic)
@@ -127,6 +157,17 @@ class Reading(unittest.TestCase):
             f.flush()
             self.assertFalse(mc.config(f.name).on)
         self.assertFalse(mc.config("/no/such/file").on)
+
+    def test_live_waits_until_everything_is_filled_in(self):
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8") as f:
+            f.write(f"MAIL_MODE=live\nMAIL_ADDRESS={BOX}\nMAIL_APP_PASSWORD=x\nMAIL_COMPANY=\nMAIL_ALLOWED={BOSS}\n")
+            f.flush()
+            cfg = mc.config(f.name)
+            self.assertEqual((cfg.on, cfg.missing), (False, ("MAIL_FROM_NAME", "MAIL_COMPANY", "MAIL_POSTAL_ADDRESS")))
+            f.write(f"MAIL_FROM_NAME=Lan\nMAIL_COMPANY=A\nMAIL_POSTAL_ADDRESS={POSTAL}\n")
+            f.flush()
+            cfg = mc.config(f.name)
+            self.assertEqual((cfg.mode, cfg.missing, cfg.notify), ("live", (), (BOSS,)))
 
 
 class Flow(unittest.TestCase):
@@ -351,7 +392,7 @@ class Flow(unittest.TestCase):
         eb.run_direct(self.store)
         self.assertEqual(self.store.event(f"approval:{A}:approved")["state"], "needs_human")
         self.assertEqual((self.sent, self.patched), ([], []))
-        self.assertIn("Đã gửi của Gmail", self.notes[-1])
+        self.assertIn("Đã gửi hoặc nhật ký", self.notes[-1])
 
     def test_daily_limit_waits(self):
         self.mode("live", per_day=0)
@@ -404,6 +445,61 @@ class Flow(unittest.TestCase):
             ("Có gì chờ duyệt không", eb.LIFECYCLE), ("alo", None),
         ):
             self.assertEqual(eb.route(text), bot, text)
+
+    # notices to the people who run this
+    def test_people_are_told_of_customers_and_requests(self):
+        self.cfg = mc.Config("live", BOX, "pw", "Lan Anh", "Công ty A", frozenset({BOSS}), 1, POSTAL, notify=(BOSS,))
+        self.take(sender=CUSTOMER, subject="Hỏi giá", text="Cho mình xin báo giá nhé")
+        eb.run_direct(self.store)
+        told = [m for m in self.sent if m["To"] == BOSS]
+        self.assertEqual((len(told), len(self.sent)), (1, 2))  # and the note to the customer
+        self.assertIn("Khách Lan vừa viết tới", told[0]["Subject"])
+        self.assertIn("xin báo giá", told[0].get_content())
+        # a request, although the limit of one mail to customers is used up
+        self.view = {**self.view, "decision": "pending", "approver": None, "content": "Thiếu địa chỉ"}
+        eb.collect(self.store, "approvals", eb.approval_events([self.view]), baseline=False)
+        eb.run_direct(self.store)
+        eb.run_direct(self.store)
+        self.assertIn("Chờ duyệt: [DUYỆT] X", self.sent[-1]["Subject"])
+        self.assertIn("không được tính là duyệt", self.sent[-1].get_content())
+        eb.run_direct(self.store)
+        self.assertEqual(len(self.sent), 3)  # once
+        self.assertEqual(self.store.mails_today(), 1)
+
+    def test_people_are_told_of_mail_nobody_handles_up_to_a_limit(self):
+        self.cfg = mc.Config("live", BOX, "pw", "", "Công ty A", frozenset({BOSS}), 20, POSTAL, notify=(BOSS,))
+        with mock.patch.object(eb, "NOTICES_PER_DAY", 2):
+            for n in range(4):
+                self.take(n, sender=f"la{n}@xa.org", auth=verdict(f"la{n}@xa.org", "fail"), mid=f"<n{n}@x>")
+            eb.run_direct(self.store)
+        self.assertEqual([m["To"] for m in self.sent], [BOSS, BOSS])
+        self.assertIn("Cần người xem thư", self.sent[0]["Subject"])
+
+    def test_notices_to_the_mailbox_itself(self):
+        self.cfg = mc.Config("live", BOX, "pw", "", "Công ty A", frozenset({BOSS}), 20, POSTAL, notify=(BOX,))
+        self.take(1, sender=CUSTOMER, subject="dừng", text="dừng")
+        eb.run_direct(self.store)
+        self.assertEqual([m["To"] for m in self.sent], [BOX])
+        # it comes back in: ignored, and what it quotes is not our own wish
+        before = len(self.store.recent(50))
+        for n, subject in ((2, self.sent[0]["Subject"]), (3, "dừng")):
+            self.take(n, sender=BOX, subject=subject, text="dừng", mid=f"<own{n}@x>")
+        eb.run_direct(self.store)
+        self.assertEqual((len(self.sent), len(self.store.recent(50))), (1, before))
+        self.assertFalse(self.store.is_stopped(BOX))
+        with self.assertRaises(mc.Refused):  # anything but a notice
+            mc.check(self.cfg, BOX, "x")
+
+    def test_who_is_told(self):
+        def notify(more):
+            with tempfile.NamedTemporaryFile("w", suffix=".env") as f:
+                f.write(f"MAIL_MODE=live\nMAIL_ADDRESS={BOX}\nMAIL_APP_PASSWORD=x\nMAIL_ALLOWED={BOSS},{BOX}\nMAIL_FROM_NAME=A\nMAIL_COMPANY=A\nMAIL_POSTAL_ADDRESS={POSTAL}\n{more}")
+                f.flush()
+                return READ_CONFIG(f.name).notify
+
+        self.assertEqual(notify(""), (BOSS,))
+        self.assertEqual(notify("MAIL_NOTIFY=none\n"), ())
+        self.assertEqual(notify(f"MAIL_NOTIFY=sep@a.vn, {BOX}\n"), (BOX, "sep@a.vn"))
 
     # customers
     def test_language_of_a_mail(self):
