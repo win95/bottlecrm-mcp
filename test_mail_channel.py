@@ -1,6 +1,7 @@
 """Run: .venv/bin/python -m unittest test_mail_channel   (no Gmail, CRM or bot needed)"""
 
 import json
+import re
 import smtplib
 import tempfile
 import unittest
@@ -380,6 +381,19 @@ class Flow(unittest.TestCase):
         self.store.update(event["key"], due=0)
         eb.run_direct(self.store)
         self.assertEqual(len(self.sent), 1)
+
+    def test_brackets_in_the_customers_subject_are_no_blank(self):
+        self.take(sender=CUSTOMER, subject="[Hỏi giá] CRM", text="Cho mình xin báo giá")
+        for subject, content, blank in (
+            ("Re: [Hỏi giá] CRM", "Chào chị", None), (None, "Chào chị", None),
+            ("Re: [Hỏi giá] CRM", "Chào chị [Tên khách]", "[Tên khách]"), ("Re: [Tên khách] CRM", "Chào chị", "[Tên khách]"),
+        ):
+            view = {**self.view, "subject": subject, "content": content}
+            if blank:
+                with self.assertRaisesRegex(eb.Refused, re.escape(blank)):
+                    eb.ready_mail(self.store, view)
+            else:
+                self.assertIn("[Hỏi giá]", eb.ready_mail(self.store, view)["subject"])
 
     def test_an_answer_does_not_wait(self):
         self.clock.now_is = datetime(2027, 1, 9, 23, 0, tzinfo=VN)

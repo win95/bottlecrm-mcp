@@ -853,7 +853,10 @@ def ready_mail(store: Store, view: dict[str, Any]) -> dict[str, Any]:
     subject = view["subject"] or (f"Re: {re.sub(r'(?i)^(re: *)+', '', earlier['subject'])}" if earlier else "")
     if not subject:
         raise Refused("thư chưa có tiêu đề")
-    if blank := mail_channel.unfinished(subject, content):
+    asked = subject  # "[Hỏi giá] ..." is the customer's own subject, not a blank of ours
+    for theirs in re.findall(r"\[[^\]\[]*\]", earlier["subject"] if earlier else ""):
+        asked = asked.replace(theirs, "")
+    if blank := mail_channel.unfinished(asked, content):
         raise Refused(f"thư còn chỗ chưa điền: {blank}")
     cfg, lead = mail_channel.config(), _uid(view["lead_id"])
     mail_channel.check(cfg, to, content)
