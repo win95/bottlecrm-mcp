@@ -314,6 +314,28 @@ class Flow(unittest.TestCase):
         self.assertEqual(self.patched[0], (f"/api/cases/{T}/", {"status": "Closed"}))
         self.assertIn("Không gửi lại", self.notes[0])
 
+    def test_approved_by_rule(self):
+        patch = mock.patch.object(eb, "AUTO_APPROVE", "on")
+        patch.start()
+        self.addCleanup(patch.stop)
+        base = {**self.view, "approver": eb.STRATEGY_EMAIL, "requested_at": "2026-12-30T00:00:00Z"}
+
+        def go(judged=True):
+            self.view = {**base, "approval_id": str(uuid.uuid4())}
+            if judged:
+                self.store.judged(self.view, "approve", "")
+            before = len(self.sent)
+            self.approve()
+            return len(self.sent) - before
+
+        self.assertEqual(go(judged=False), 0)  # approved with the bot's account, not by the rules
+        self.assertEqual(go(), 1)
+        self.shown = self.document().replace("lời mời", "lời mời giảm 90%")
+        self.assertEqual(go(), 0)
+        self.assertIn("khác bản đã duyệt", self.store.meta("breaker"))
+        self.shown = None
+        self.assertEqual(go(), 0)  # stopped before it went out
+
     def test_what_is_never_sent(self):
         good = dict(self.view)
         for change, why in (

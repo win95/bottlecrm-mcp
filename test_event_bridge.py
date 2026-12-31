@@ -100,6 +100,142 @@ class Bridge(unittest.TestCase):
         self.assertEqual(self.log_outreach.call_count, eb.MAX_ATTEMPTS)
         self.assertIn("@admin", self.notes[-1][1]["comment"])
 
+    # the rules, on trial
+    def on_trial(self, first=eb.rules.APPROVE):
+        self.patch(eb, "AUTO_APPROVE", "shadow")
+        self.patch(eb, "case_file", lambda _s, v: eb.rules.CaseFile(v, {}, [], [], [], {"name": "X", "profile": "giá 5 triệu đồng"}, {}, {},
+                                                                    frozenset(), ""))
+        self.patch(eb.rules, "check", lambda _c: (first, [] if first == eb.rules.APPROVE else [eb.rules.Finding("C5", first, "lý do")]))
+        self.now = view(ticket="[DUYỆT] Trả lời — X #e125", content="Chào", subject="Re: x")
+        self.read(self.now)
+        eb.run_direct(self.store)
+
+    def judged(self, text, *tools):
+        tools = [{"role": "bot", "kind": "activity", "tool": {"name": t}} for t in tools or ("bottlecrm.crm_get_lead",)]
+        answer = {"job": {}, "messages": [*tools, {"role": "bot", "kind": "text", "text": text}]}
+        self.turn((0, {"threadId": "t", "since": 1}), (0, {"job": {}, "messages": answer["messages"][-1:], "hasMore": True}), (0, answer))
+        return self.store.verdicts()[0]["verdict"]
+
+    GOOD = "\n".join(f'{q}: ĐẠT | "giá 5 triệu đồng"' for q in eb.rules.ASKED[eb.rules.ANSWER])
+
+    def test_trial_only_writes_internal_notes(self):
+        self.on_trial()
+        self.assertEqual(self.store.next_turn()["bot"], eb.STRATEGY)
+        self.assertEqual(self.judged(self.GOOD), "approve")
+        self.assertIn("sẽ DUYỆT", self.notes[-1][1]["comment"])
+        self.assertEqual({path for path, _ in self.notes}, {f"/api/cases/{T}/"})
+        self.assertTrue(all(body["is_internal"] and set(body) == {"comment", "is_internal"} for _, body in self.notes))
+        self.store.person_decided([view("rejected")])
+        self.store.person_decided([view("sent")])  # what was decided first stays
+        self.assertEqual(self.store.verdicts()[0]["person"], "rejected")
+
+    def test_trial_stopped_by_the_first_layer_starts_no_bot(self):
+        self.on_trial(eb.rules.PERSON)
+        self.assertIsNone(self.store.next_turn())
+        self.assertIn("CHUYỂN NGƯỜI", self.notes[-1][1]["comment"])
+
+    def test_judge_that_writes_or_fails_goes_to_a_person(self):
+        self.on_trial()
+        self.assertEqual(self.judged(self.GOOD, "bottlecrm.crm_update_lead"), "person")
+
+    def test_judge_that_cannot_start_goes_to_a_person(self):
+        self.on_trial()
+        for _ in range(eb.MAX_ATTEMPTS):
+            self.store.update(f"judge:{A}", due=0)
+            self.turn(RuntimeError("down"))
+        self.assertEqual(self.store.verdicts()[0]["verdict"], "person")
+
+    def test_judged_also_after_the_person_decided(self):
+        self.on_trial()
+        self.now = {**self.now, "decision": "sent"}
+        self.assertEqual(self.judged(self.GOOD), "approve")
+
+    def test_a_fault_in_the_rules_leaves_the_request_to_the_person(self):
+        self.patch(eb, "AUTO_APPROVE", "shadow")
+        self.read(view())  # the fake CRM has no client profiles: case_file raises
+        eb.run_direct(self.store)
+        self.assertEqual(self.states(), {"pending": "done"})
+        self.assertEqual(self.store.verdicts()[0]["verdict"], "person")
+
+    def test_off_judges_nothing(self):
+        self.read(view())
+        eb.run_direct(self.store)
+        self.assertEqual(self.store.verdicts(), [])
+
+    # the rules, deciding
+    def live(self, first=eb.rules.APPROVE, **post):
+        self.post = mock.Mock(**({"return_value": mock.Mock(status_code=200)} | post))
+        self.patch(eb.httpx, "post", self.post)
+        with open(f"{self.dir.name}/token", "w") as f:
+            f.write("secret")
+        self.patch(eb, "APPROVER_TOKEN_FILE", f"{self.dir.name}/token")
+        self.told = []
+        self.patch(eb, "tell", lambda _s, _k, subject, _t: self.told.append(subject))
+        self.on_trial(first)
+        eb.AUTO_APPROVE = "on"  # on_trial's patch puts it back
+
+    def live_run(self, first=eb.rules.APPROVE, **post):
+        self.live(first, **post)
+        self.store.add(eb._event("approval:x:pending", "pending", None, ticket_id=T, approval_id=A, kind="send"))
+        eb.run_direct(self.store)
+
+    def pressed(self):
+        return [c.args[0].rsplit("/", 2)[1] for c in self.post.call_args_list]
+
+    def test_on_approves_what_passed(self):
+        self.live_run()
+        self.assertEqual(self.pressed(), [])  # not before the Strategy Manager has read it
+        self.judged(self.GOOD)
+        self.assertEqual(self.pressed(), ["approve"])
+        self.assertEqual(self.post.call_args.kwargs["json"], {})
+        self.assertEqual(self.store.verdicts()[0]["person"], "auto")
+        self.assertIn("Đã tự duyệt", self.told[-1])
+
+    def test_on_returns_with_the_reason_and_leaves_the_rest(self):
+        self.live_run(eb.rules.RETURN)
+        self.assertEqual(self.pressed(), ["reject"])
+        self.assertIn("lý do", self.post.call_args.kwargs["json"]["reason"])
+
+        self.now = view(approval="B", ticket="[DUYỆT] Trả lời — X #e125")
+        eb.rules.check = lambda _c: (eb.rules.PERSON, [eb.rules.Finding("C15", eb.rules.PERSON, "hợp đồng")])
+        eb.try_rules(self.store, self.now)
+        self.assertEqual(self.pressed(), ["reject"])
+        self.assertIn("Chờ duyệt", self.told[-1])
+
+    def test_breaker(self):
+        self.live_run()
+        self.assertTrue(eb.deciding(self.store))
+        eb.trip(self.store, "thử")
+        self.judged(self.GOOD)
+        self.assertEqual(self.pressed(), [])  # tripped while the bot was reading
+        self.assertIn("Chờ duyệt", self.told[-1])
+
+    def test_what_trips_the_breaker(self):
+        self.live()
+        by_rule = view("sent", approver=eb.STRATEGY_EMAIL, ticket_status="Closed")
+        self.store.judged(by_rule, "approve", "")
+        self.assertEqual(eb.watch_decisions(self.store, [by_rule]), [by_rule])
+        self.assertTrue(eb.deciding(self.store))
+        eb.watch_decisions(self.store, [{**by_rule, "decision": "approved", "ticket_status": "Rejected"}])
+        self.assertFalse(eb.deciding(self.store))
+        self.store.set_meta("breaker", "")  # resume: the same ticket does not trip it again
+        eb.watch_decisions(self.store, [{**by_rule, "decision": "approved", "ticket_status": "Rejected"}])
+        self.assertTrue(eb.deciding(self.store))
+        # A bot's account approved something the rules did not.
+        for wrong in (view("approved", approval="C", approver=eb.STRATEGY_EMAIL), view("approved", "deal", A, approver=eb.STRATEGY_EMAIL)):
+            self.store.set_meta("breaker", "")
+            self.store.set_meta("breaker_seen", "[]")
+            self.assertEqual(eb.watch_decisions(self.store, [wrong]), [])
+            self.assertFalse(eb.deciding(self.store))
+
+    def test_three_failures_trip_it(self):
+        self.live(side_effect=RuntimeError("CRM down"))
+        for n in range(3):
+            self.assertTrue(eb.deciding(self.store))
+            eb.tell_verdict(self.store, view(approval=str(n)), "approve", [])
+        self.assertFalse(eb.deciding(self.store))
+        self.assertIsNone(self.store.verdicts()[0]["person"])
+
     # bot turns
     def test_who_gets_which_decision(self):
         cases = {("rejected", "send"): eb.LIFECYCLE, ("rejected", "kb"): eb.DELIVERY, ("approved", "deal"): eb.LIFECYCLE,
@@ -286,6 +422,8 @@ class Bridge(unittest.TestCase):
         self.assertEqual(due(sent), ["life:D+3:2026-12-30"])
         self.assertEqual(due(), [])  # nothing sent yet
         self.assertEqual(due(sent, reply()), [])  # the customer answered
+        asked = reply(at="2026-12-26T03:00:00Z")
+        self.assertEqual(due(asked, sent), ["life:D+3:2026-12-30"])  # wrote first, then left our answer unanswered
         self.assertEqual(due(sent, now=now.replace(hour=7)), [])
         self.assertEqual(due(sent, now=now - timedelta(days=1)), [])
         late = reply("s", "outbound", "2026-12-28T03:00:00Z")  # D+0 went out a day late
@@ -412,7 +550,7 @@ class Bridge(unittest.TestCase):
         self.assertEqual(poll(), {"task:t": 4})
 
     def test_every_prompt_fills_with_ids_only(self):
-        ids = dict.fromkeys(("ticket_id", "kind", "interaction_id", "lead_id", "opportunity_id", "task_id", "short"), "ID")
+        ids = dict.fromkeys(("ticket_id", "kind", "interaction_id", "lead_id", "opportunity_id", "task_id", "short", "tasks", "questions"), "ID")
         for text in eb.PROMPTS.values():
             self.assertNotIn("{", text.format(**ids))
 

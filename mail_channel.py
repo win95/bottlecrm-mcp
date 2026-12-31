@@ -268,7 +268,7 @@ def new_words(text: str) -> str:
 _VIETNAMESE = re.compile(r"\w*[ăđơưẠ-ỹ]\w*", re.IGNORECASE)
 _ENGLISH = frozenset(
     "and are at been could does for from have hello how interested is it know like more our please thank thanks "
-    "that this we what when with would yes you your".split()
+    "that this we what when with would yes you your about dear need information product price send".split()
 )
 
 # Vietnamese mails often end in English: "Thanks and best regards".
