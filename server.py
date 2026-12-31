@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from datetime import date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -252,6 +253,15 @@ def _lead_sources() -> list[dict[str, Any]]:
     srcs = data.get("sources") if isinstance(data, dict) else data
     return [x for x in (srcs or []) if isinstance(x, dict) and x.get("is_active", True)]
 
+def _place(*parts: Any) -> str:
+    """A place name without accents, "thành phố" and the like: " da nang", "ho chi minh"."""
+    text = " ".join(str(p) for p in parts if p).casefold().replace("đ", "d")
+    text = "".join(c for c in unicodedata.normalize("NFD", text) if not unicodedata.combining(c))
+    text = " ".join(re.findall(r"[a-z0-9]+", text))
+    text = re.sub(r"\b(tphcm|tp hcm|hcmc|hcm|sai gon|saigon)\b", "ho chi minh", text)
+    return " ".join(re.sub(r"\b(thanh pho|tp|tinh|city|province)\b", " ", text).split())
+
+
 def _cap(limit: int) -> int:
     return max(1, min(int(limit), MAX_LIMIT))
 
@@ -488,18 +498,37 @@ def crm_list_leads(
     status: str | None = None,
     limit: int = 20,
     meeting: str | None = None,
+    city: str | None = None,
 ) -> Any:
-    """List leads. Optional search and status filters.
+    """List leads.
 
+    search: matches ONLY the person's name, the company name and the email. A place, an
+        industry or a word from the notes finds nothing here, which does not mean there is
+        no such lead: use city, or list without search and read the rows.
+    city: leads in this city or province, with or without accents ("Đà Nẵng", "da nang",
+        "TP.HCM"). Works together with the other filters. Returns {"city", "count", "leads",
+        "without_city"}; without_city counts the leads whose place is unknown.
     meeting: only leads whose meeting is booked | no_show | held | qualified |
         rejected (see crm_set_meeting).
     """
     if meeting is not None and meeting not in _MEETING:
         raise ValueError("meeting must be one of: " + ", ".join(_MEETING))
-    return _get(
-        "/api/leads/",
-        {"search": search, "status": status, "limit": _cap(limit), "cf_sql_status": meeting},
-    )
+    params = {"search": search, "status": status, "limit": _cap(limit), "cf_sql_status": meeting}
+    if not (city or "").strip():
+        return _get("/api/leads/", params)
+    want = _place(city)
+    if not want:
+        raise ValueError("city must name a city or province")
+    # BottleCRM compares city letter by letter, so "Da Nang" would miss "Đà Nẵng".
+    rows = _lead_rows(_get("/api/leads/", {**params, "limit": 1000}))
+    places = [_place(r.get("city"), r.get("state"), r.get("address_line")) for r in rows]
+    hits = [r for r, p in zip(rows, places) if f" {want} " in f" {p} "]
+    return {
+        "city": city.strip(),
+        "count": len(hits),
+        "leads": hits[: _cap(limit)],
+        "without_city": sum(not p for p in places),
+    }
 
 
 @mcp.tool()
