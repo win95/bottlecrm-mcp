@@ -60,21 +60,21 @@ MAX_TURNS = int(os.environ.get("BRIDGE_MAX_TURNS_PER_HOUR", "10"))
 # Lead -> Researcher -> Content -> Lifecycle. Off by default: one Prospector run
 # imports several leads, and each would start three bot turns.
 HANDOFF = os.environ.get("BRIDGE_HANDOFF", "0") == "1"
-HUMAN = os.environ.get("BRIDGE_HUMAN", "duc.tran")  # local part of the CRM email
-BOT_EMAIL = os.environ.get("BRIDGE_BOT_EMAIL", "claude-agent@localhost")
+HUMAN = os.environ.get("BRIDGE_HUMAN", "admin")  # local part of the CRM email
+BOT_EMAIL = os.environ.get("BRIDGE_BOT_EMAIL", "claude-agent@sell-ai.store")
 BOT_EMAILS = frozenset(
     e.strip() for e in os.environ.get(
         "BRIDGE_BOT_EMAILS",
         ",".join([
             BOT_EMAIL,
-            "prospector-agent@localhost",
-            "research-agent@localhost",
-            "content-agent@localhost",
-            "lifecycle-agent@localhost",
-            "coach-agent@localhost",
-            "strategy-agent@localhost",
-            "delivery-agent@localhost",
-            "auditor-agent@localhost",
+            "prospector-agent@sell-ai.store",
+            "research-agent@sell-ai.store",
+            "content-agent@sell-ai.store",
+            "lifecycle-agent@sell-ai.store",
+            "coach-agent@sell-ai.store",
+            "strategy-agent@sell-ai.store",
+            "delivery-agent@sell-ai.store",
+            "auditor-agent@sell-ai.store",
         ])
     ).split(",") if e.strip()
 )

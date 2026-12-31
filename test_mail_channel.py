@@ -181,7 +181,7 @@ class Flow(unittest.TestCase):
         self.view = {
             "ticket": "[DUYỆT] X", "ticket_id": T, "approval_id": A, "decision": "approved", "kind": "send",
             "lead_id": LEAD, "decided_at": "2026-12-30T01:00:00Z", "channel": "email", "recipient": CUSTOMER,
-            "subject": "Mời demo", "content": f"Chào chị Lan,\nEm gửi lời mời.{FOOTER}", "approver": "duc.tran@localhost",
+            "subject": "Mời demo", "content": f"Chào chị Lan,\nEm gửi lời mời.{FOOTER}", "approver": "admin@sell-ai.store",
         }
         self.shown = None
         self.lead = {"id": LEAD, "country": "VN", "marketing_consent": ""}
@@ -261,12 +261,12 @@ class Flow(unittest.TestCase):
             ({"content": "Em là [Tên người gửi]"}, "chưa điền"), ({"recipient": "cần bổ sung"}, "địa chỉ email"),
             ({"recipient": None}, "địa chỉ email"), ({"recipient": f"{CUSTOMER}, x@y.vn"}, "địa chỉ email"),
             ({"subject": None}, "tiêu đề"), ({"approver": None}, "người duyệt"),
-            ({"approver": "lifecycle-agent@localhost"}, "người duyệt"),
+            ({"approver": "lifecycle-agent@sell-ai.store"}, "người duyệt"),
         ):
             self.view = {**good, **change, "approval_id": str(uuid.uuid4())}
             self.approve()
             self.assertIn(why, self.notes[-1])
-            self.assertIn("@duc.tran", self.notes[-1])
+            self.assertIn("@admin", self.notes[-1])
         self.view = {**good, "approval_id": str(uuid.uuid4())}
         self.shown = self.document().replace("lời mời", "lời mời giảm 90%")
         self.approve()
@@ -335,7 +335,7 @@ class Flow(unittest.TestCase):
         self.assertEqual((event["state"], event["attempts"], self.sent), ("queued", 0, []))
         self.assertEqual(datetime.fromtimestamp(event["due"], VN).strftime("%d %H:%M"), "05 20:30")
         self.assertIn("20:30 ngày 05/01 giờ Việt Nam (08:30 giờ New York)", self.notes[-1])
-        self.assertNotIn("@duc.tran", self.notes[-1])
+        self.assertNotIn("@admin", self.notes[-1])
         self.store.update(event["key"], due=0)
         eb.run_direct(self.store)
         self.assertEqual(len(self.notes), 1)  # said once
@@ -454,6 +454,7 @@ class Flow(unittest.TestCase):
         told = [m for m in self.sent if m["To"] == BOSS]
         self.assertEqual((len(told), len(self.sent)), (1, 2))  # and the note to the customer
         self.assertIn("Khách Lan vừa viết tới", told[0]["Subject"])
+        self.assertTrue(told[0]["Date"])
         self.assertIn("xin báo giá", told[0].get_content())
         # a request, although the limit of one mail to customers is used up
         self.view = {**self.view, "decision": "pending", "approver": None, "content": "Thiếu địa chỉ"}

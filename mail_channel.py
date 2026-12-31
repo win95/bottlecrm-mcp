@@ -27,11 +27,11 @@ import smtplib
 import ssl
 import unicodedata
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from email import message_from_bytes, policy
 from email.headerregistry import Address
 from email.message import EmailMessage
-from email.utils import getaddresses, make_msgid
+from email.utils import format_datetime, getaddresses, make_msgid
 from zoneinfo import ZoneInfo
 
 log = logging.getLogger("mail")
@@ -412,6 +412,7 @@ def compose(
     msg["To"] = Address(addr_spec=to)
     msg["Subject"] = " ".join(subject.split())[:200]
     msg["Message-ID"] = message_id
+    msg["Date"] = format_datetime(datetime.now(timezone.utc))
     if reply_to and re.fullmatch(r"<[^<>\s]+>", reply_to):
         msg["In-Reply-To"] = reply_to
         msg["References"] = reply_to

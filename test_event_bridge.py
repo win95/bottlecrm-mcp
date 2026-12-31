@@ -20,7 +20,7 @@ def view(decision="pending", kind="send", approval=A, **more):
     }
 
 
-def reply(id="i1", direction="inbound", at="2026-12-28T02:00:00Z", by="duc.tran@localhost"):
+def reply(id="i1", direction="inbound", at="2026-12-28T02:00:00Z", by="admin@sell-ai.store"):
     return {"id": id, "direction": direction, "created_at": at, "logged_by_details": by and {"email": by}}
 
 
@@ -98,7 +98,7 @@ class Bridge(unittest.TestCase):
             eb.run_direct(self.store)
         self.assertEqual(self.states(), {"sent": "failed"})
         self.assertEqual(self.log_outreach.call_count, eb.MAX_ATTEMPTS)
-        self.assertIn("@duc.tran", self.notes[-1][1]["comment"])
+        self.assertIn("@admin", self.notes[-1][1]["comment"])
 
     # bot turns
     def test_who_gets_which_decision(self):
@@ -147,7 +147,7 @@ class Bridge(unittest.TestCase):
             self.read(view("rejected", approval=a))
             self.turn((0, {"threadId": "t", "since": 1}), (code, {"job": {}}))
             self.assertEqual(self.store.recent(1)[0]["state"], state)
-            self.assertIn("@duc.tran", self.notes[-1][1]["comment"])
+            self.assertIn("@admin", self.notes[-1][1]["comment"])
 
     # a turn that hangs: `now` is the server clock, in ms like `since`
     START = (0, {"threadId": "t", "since": 0})
@@ -252,7 +252,7 @@ class Bridge(unittest.TestCase):
             eb.collect(self.store, "deals", eb.won_events())
         self.assertEqual(self.store.next_turn()["key"], "deal:late:won")
 
-        human, bot = {"email": "duc.tran@localhost"}, {"email": eb.BOT_EMAIL}
+        human, bot = {"email": "admin@sell-ai.store"}, {"email": eb.BOT_EMAIL}
         cases = [dict(id=i, name=n, status=s, created_by=c) for i, n, s, c in (
             ("a", "Lỗi", "New", human), ("b", "[DUYỆT] Lỗi", "New", human), ("c", "Lỗi", "Closed", human),
             ("d", "Lỗi", "New", bot), ("e", "Từ email", "New", None))]

@@ -50,13 +50,14 @@ _INTERNAL = {
     "is_sample", "created_on_arrow", "stage_kind", "milestone_50_notified", "milestone_90_notified",
     "milestone_100_notified",
 }
-# Long texts are cut in these lists; the tool named here reads one in full.
+# Long texts are cut in these lists; the tool named here reads one in full. Not in
+# crm_list_kb: the bots read the articles from that list and do not open each one.
 _FULL_TEXT = {
-    "crm_list_leads": "crm_get_lead", "crm_list_kb": "crm_get_kb", "crm_list_tickets": "crm_get_ticket",
+    "crm_list_leads": "crm_get_lead", "crm_list_tickets": "crm_get_ticket",
     "crm_list_opportunities": "crm_get_opportunity", "crm_list_accounts": "crm_get_account",
     "crm_list_projects": "crm_get_project",
 }
-_CUT = 300
+_CUT = 1000  # the bots often work from the list alone
 _MICROSECONDS = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.\d+(Z|[+-]\d\d:\d\d)")
 
 
@@ -189,43 +190,43 @@ def _extra(extra_json: Any) -> dict[str, Any]:
 
 # Title prefix -> agent user email (org profiles created for each bot).
 PREFIX_AGENT_EMAIL = {
-    "[COACH]": os.environ.get("BOTTLECRM_AGENT_COACH", "coach-agent@localhost"),
-    "[RESEARCH]": os.environ.get("BOTTLECRM_AGENT_RESEARCH", "research-agent@localhost"),
-    "[MKT]": os.environ.get("BOTTLECRM_AGENT_CONTENT", "content-agent@localhost"),
-    "[LIFE]": os.environ.get("BOTTLECRM_AGENT_LIFECYCLE", "lifecycle-agent@localhost"),
-    "[PROSPECT]": os.environ.get("BOTTLECRM_AGENT_PROSPECTOR", "prospector-agent@localhost"),
-    "[STRATEGY]": os.environ.get("BOTTLECRM_AGENT_STRATEGY", "strategy-agent@localhost"),
-    "[STRAT]": os.environ.get("BOTTLECRM_AGENT_STRATEGY", "strategy-agent@localhost"),
+    "[COACH]": os.environ.get("BOTTLECRM_AGENT_COACH", "coach-agent@sell-ai.store"),
+    "[RESEARCH]": os.environ.get("BOTTLECRM_AGENT_RESEARCH", "research-agent@sell-ai.store"),
+    "[MKT]": os.environ.get("BOTTLECRM_AGENT_CONTENT", "content-agent@sell-ai.store"),
+    "[LIFE]": os.environ.get("BOTTLECRM_AGENT_LIFECYCLE", "lifecycle-agent@sell-ai.store"),
+    "[PROSPECT]": os.environ.get("BOTTLECRM_AGENT_PROSPECTOR", "prospector-agent@sell-ai.store"),
+    "[STRATEGY]": os.environ.get("BOTTLECRM_AGENT_STRATEGY", "strategy-agent@sell-ai.store"),
+    "[STRAT]": os.environ.get("BOTTLECRM_AGENT_STRATEGY", "strategy-agent@sell-ai.store"),
     # Human approval queue -> Duc Tran (personal ADMIN profile, co-director).
     # Phase 2 SERVE: post-sale delivery & support -> Delivery & Support.
-    "[DELIVERY]": os.environ.get("BOTTLECRM_AGENT_DELIVERY", "delivery-agent@localhost"),
-    "[DELIV]": os.environ.get("BOTTLECRM_AGENT_DELIVERY", "delivery-agent@localhost"),
-    "[SUPPORT]": os.environ.get("BOTTLECRM_AGENT_DELIVERY", "delivery-agent@localhost"),
-    "[SUP]": os.environ.get("BOTTLECRM_AGENT_DELIVERY", "delivery-agent@localhost"),
-    "[APPROVE]": os.environ.get("BOTTLECRM_HUMAN_APPROVER", "duc.tran@localhost"),
-    "[HUMAN]": os.environ.get("BOTTLECRM_HUMAN_APPROVER", "duc.tran@localhost"),
+    "[DELIVERY]": os.environ.get("BOTTLECRM_AGENT_DELIVERY", "delivery-agent@sell-ai.store"),
+    "[DELIV]": os.environ.get("BOTTLECRM_AGENT_DELIVERY", "delivery-agent@sell-ai.store"),
+    "[SUPPORT]": os.environ.get("BOTTLECRM_AGENT_DELIVERY", "delivery-agent@sell-ai.store"),
+    "[SUP]": os.environ.get("BOTTLECRM_AGENT_DELIVERY", "delivery-agent@sell-ai.store"),
+    "[APPROVE]": os.environ.get("BOTTLECRM_HUMAN_APPROVER", "admin@sell-ai.store"),
+    "[HUMAN]": os.environ.get("BOTTLECRM_HUMAN_APPROVER", "admin@sell-ai.store"),
 }
 AGENT_NAME_EMAIL = {
-    "sales coach": "coach-agent@localhost",
-    "coach": "coach-agent@localhost",
-    "researcher": "research-agent@localhost",
-    "research": "research-agent@localhost",
-    "content": "content-agent@localhost",
-    "lifecycle": "lifecycle-agent@localhost",
-    "prospector": "prospector-agent@localhost",
-    "strategy manager": "strategy-agent@localhost",
-    "strategy": "strategy-agent@localhost",
-    "delivery & support": "delivery-agent@localhost",
-    "delivery and support": "delivery-agent@localhost",
-    "delivery": "delivery-agent@localhost",
-    "support": "delivery-agent@localhost",
-    "delivery-agent@localhost": "delivery-agent@localhost",
-    "duc tran": "duc.tran@localhost",
-    "duc": "duc.tran@localhost",
-    "duc.tran@localhost": "duc.tran@localhost",
-    "human": "duc.tran@localhost",
-    "owner": "duc.tran@localhost",
-    "approver": "duc.tran@localhost",
+    "sales coach": "coach-agent@sell-ai.store",
+    "coach": "coach-agent@sell-ai.store",
+    "researcher": "research-agent@sell-ai.store",
+    "research": "research-agent@sell-ai.store",
+    "content": "content-agent@sell-ai.store",
+    "lifecycle": "lifecycle-agent@sell-ai.store",
+    "prospector": "prospector-agent@sell-ai.store",
+    "strategy manager": "strategy-agent@sell-ai.store",
+    "strategy": "strategy-agent@sell-ai.store",
+    "delivery & support": "delivery-agent@sell-ai.store",
+    "delivery and support": "delivery-agent@sell-ai.store",
+    "delivery": "delivery-agent@sell-ai.store",
+    "support": "delivery-agent@sell-ai.store",
+    "delivery-agent@sell-ai.store": "delivery-agent@sell-ai.store",
+    "duc tran": "admin@sell-ai.store",
+    "duc": "admin@sell-ai.store",
+    "admin@sell-ai.store": "admin@sell-ai.store",
+    "human": "admin@sell-ai.store",
+    "owner": "admin@sell-ai.store",
+    "approver": "admin@sell-ai.store",
 }
 
 
@@ -1132,16 +1133,16 @@ def crm_create_task(
     priority: Low | Medium | High (default Medium).
 
     due_date: ISO date if your CRM accepts it on this field name.
-    assigned_to: profile UUID, agent email (e.g. coach-agent@localhost) or agent
+    assigned_to: profile UUID, agent email (e.g. coach-agent@sell-ai.store) or agent
         name (e.g. "Sales Coach"); a list of those is accepted too. When omitted,
         the assignee is chosen from the title prefix: [COACH] -> coach-agent,
         [RESEARCH] -> research-agent, [MKT] -> content-agent, [LIFE] -> lifecycle-agent,
         [PROSPECT] -> prospector-agent, [STRAT] / [STRATEGY] -> strategy-agent,
         [DELIV] / [DELIVERY] / [SUP] / [SUPPORT] -> delivery-agent
-        (@localhost); [HUMAN] -> Duc Tran (duc.tran@localhost, the
+        (@sell-ai.store); [HUMAN] -> Duc Tran (admin@sell-ai.store, the
         human approver). Delivery aliases for assigned_to: "Delivery & Support",
-        "delivery", "support", "delivery-agent@localhost". Human aliases for assigned_to: "Duc Tran", "duc",
-        "duc.tran@localhost", "human", "owner", "approver".
+        "delivery", "support", "delivery-agent@sell-ai.store". Human aliases for assigned_to: "Duc Tran", "duc",
+        "admin@sell-ai.store", "human", "owner", "approver".
     account / opportunity / lead: UUID of the parent record. BottleCRM links a
         task to at most ONE parent, so pass only one of them.
     extra_json: optional JSON object merged into the body (assignee, links, etc.).

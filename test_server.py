@@ -63,11 +63,13 @@ class ForBot(unittest.TestCase):
             self.assertIs(server.crm_get_lead("l1"), page)  # Python callers get it all
 
     def test_long_texts_are_cut_in_lists_and_say_so(self):
-        r = self.call("crm_list_kb", {}, {"results": [{"id": "k", "description": "y" * 4000}, {"id": "s", "description": "short"}]})
-        long, short = r["results"]
-        self.assertTrue(long["description"].startswith("y" * 300 + "…"))
-        self.assertIn("4000 characters: read it with crm_get_kb", long["description"])
+        rows = [{"id": "k", "description": "y" * 4000}, {"id": "s", "description": "short"}]
+        long, short = self.call("crm_list_tickets", {}, {"cases": rows})["cases"]
+        self.assertTrue(long["description"].startswith("y" * server._CUT + "…"))
+        self.assertIn("4000 characters: read it with crm_get_ticket", long["description"])
         self.assertEqual(short["description"], "short")
+        # the bots work from this list, so it keeps the whole articles
+        self.assertEqual(self.call("crm_list_kb", {}, {"results": rows})["results"], rows)
 
     def test_choices_are_not_mistaken_for_records(self):
         leads = {"open_leads": {"open_leads": [{"id": "a"}]}, "contacts": [{"id": "c"}]}
