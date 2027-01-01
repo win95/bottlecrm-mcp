@@ -41,6 +41,7 @@ MIN_MINUTES = 15  # a shorter meeting is not a qualified one, as sell-ai.store s
 OBJECTION_DAYS = 2  # "48 giờ làm việc", read as two working days; a contract may say otherwise
 MAX_NEW_LEADS = 20  # a week, the most crm-ai-prospect takes in one round
 REMIND_BEFORE = timedelta(days=14)
+REVIEW_BEFORE = timedelta(days=7)  # the last review, while the client still decides
 BOT_LANGUAGES = {"tiếng việt", "vietnamese", "vi", "tiếng anh", "english", "en"}
 # The countries the bots can search by themselves: places-api has their companies, and the
 # rules for writing to them are in the Knowledge base. Japan is left to a person: most
@@ -717,6 +718,13 @@ def events(store: Any, now: datetime) -> Iterator[tuple[str, str, str | None, di
                 yield f"service:{_key(c)}:fees:{first}", "service", None, {"client": c.client, "step": "fees", "period": first.isoformat()}
         if c.end - REMIND_BEFORE <= today <= c.end:
             yield f"service:{_key(c)}:end:{c.end}", "service", None, {"client": c.client, "step": "end"}
+        for when, first, ask in (
+            ("giữa kỳ", c.start + (c.end - c.start) // 2, "nên đổi gì trong nửa còn lại."),
+            ("cuối kỳ", c.end - REVIEW_BEFORE, "nên gia hạn, đổi gói hay dừng, vì sao."),
+        ):
+            if first <= today < first + timedelta(days=7) and now.weekday() < 5:
+                yield f"service:{_key(c)}:review:{first}", "review", "Strategy Manager", {
+                    "client": c.client, "when": when, "plan": c.plan, "start": f"{c.start:%d/%m/%Y}", "end": f"{c.end:%d/%m/%Y}", "ask": ask}
         if c.runs_on(today) and not problems and c.calls != NO_CALLS and now.weekday() < 5 and today not in c.days_off:
             yield f"service:{_key(c)}:calls:{today}", "service", None, {"client": c.client, "step": "calls"}
         if c.runs_on(today) and not problems and c.new_leads and now.weekday() < 5 and searched(c.markets):

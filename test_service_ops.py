@@ -153,6 +153,19 @@ class Service(unittest.TestCase):
         notes = so.check(contract(**{"Ngôn ngữ": "Tiếng Nhật", "Thị trường": "Nhật Bản", "Phí mỗi cuộc hẹn": "900.000"}))[1]
         self.assertEqual([any(w in n for n in notes) for w in ("Tiếng Nhật", "Nhật Bản", "900.000")], [True] * 3)
 
+    def test_two_reviews_in_a_contract(self):
+        c = so.contracts()[0]
+        found = {}
+        for n in range((c.end - c.start).days + 20):
+            day = c.start + so.timedelta(days=n)
+            for k, a, b, d in so.events(self.store, datetime(day.year, day.month, day.day, 9, tzinfo=so.server._TZ)):
+                if a == "review":
+                    found.setdefault(k, (day, b, d["when"]))
+        (mid, *first), (last, *second) = found.values()
+        self.assertEqual((first, second), (["Strategy Manager", "giữa kỳ"], ["Strategy Manager", "cuối kỳ"]))
+        self.assertLessEqual(abs((mid - c.start).days * 2 - (c.end - c.start).days), 5)
+        self.assertTrue(4 <= (c.end - last).days <= 7 and mid.weekday() < 5 and last.weekday() < 5)
+
     def test_events_follow_the_calendar(self):
         self.assertEqual(set(self.events(2027, 1, 8, 9)) - {"campaign"}, {k for k in self.events(2027, 1, 8, 9) if k.startswith("ready")})
         self.assertNotIn("campaign", self.events(2027, 1, 8, 9))  # not started yet

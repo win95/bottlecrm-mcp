@@ -298,7 +298,7 @@ class Bridge(unittest.TestCase):
 
     def hang(self, *tools, action=None):
         """A turn that used these tools, then went silent and was stopped."""
-        self.store.add(eb._event("morning:2026-12-28", "morning", eb.COACH)) if action else self.read(view("rejected"))
+        self.store.add(eb._event("life:t:2026-12-28", action, eb.LIFECYCLE)) if action else self.read(view("rejected"))
         notice = self.said("notice: Grok Build is waiting on its model", 60_000)
         used = [self.said(t, 1000) for t in tools]
         return self.turn(
@@ -317,8 +317,8 @@ class Bridge(unittest.TestCase):
         self.assertEqual(self.states(), {"rejected": "failed"})
         self.assertIn("bị treo khi đang làm dở", self.notes[-1][1]["comment"])
 
-    def test_stuck_morning_report_starts_over_whatever_it_did(self):
-        self.hang("bottlecrm-coach.crm_create_task", action="morning")
+    def test_stuck_followup_starts_over_whatever_it_did(self):
+        self.hang("bottlecrm-lifecycle.crm_create_task", action="followup")
         self.assertEqual(self.states(), {"2026-12-28": "queued"})
 
     def test_slow_queued_and_working_turns_are_not_stopped(self):
@@ -408,6 +408,61 @@ class Bridge(unittest.TestCase):
         with mock.patch.object(eb, "DAY_START", ""):
             self.assertEqual(at(30, 8), 1)
 
+    def test_morning_report_needs_no_bot(self):
+        now = datetime(2026, 12, 28, 8, tzinfo=eb.TZ)
+        old, new = "2026-12-20T00:00:00Z", "2026-12-27T00:00:00Z"
+        rows = [lead(LEAD, created_at=new), lead("b", created_at=old, custom_fields={"khach_thue": "AWING"}),
+                lead("c", created_at=new, custom_fields={}), lead("d", title="X [DEMO]", created_at=new)]
+        tasks = [{"id": str(n), "title": t, "due_date": d, "lead": None} for n, (t, d) in enumerate((
+            ("[HUMAN] Gọi A", "2026-12-26"), ("[HUMAN] Gọi B", None), ("[HUMAN] Gọi [DEMO]", "2026-12-26"), ("[LIFE] D+3 (A)", "2026-12-28")))]
+
+        def get(path, params):
+            if path == "/api/leads/":
+                return {"open_leads": {"open_leads": rows[params["offset"]:], "leads_count": len(rows)}}
+            if path == "/api/tasks/":
+                return {"tasks": [t for t in tasks if params.get("search", "") in t["title"]][params["offset"]:], "tasks_count": 0}
+            deals = [{"name": "Deal cũ"}] if params.get("rotten") else [{"name": "Deal cũ"}, {"name": "Deal mới"}]
+            return {"opportunities": deals[params["offset"]:], "opportunities_count": len(deals)}
+
+        self.patch(eb.server, "_get", get)
+        self.patch(eb.server, "crm_list_goals", lambda: {"goals": []})
+        self.patch(eb, "approvals", lambda: [
+            view(ticket="[DUYỆT] Gửi D+0 — A"), view("sent", decided_at=new), view(ticket="[DUYỆT] [DEMO]"),
+            view("approved", ticket="[DUYỆT] Gửi D+0 — B", lead_id="b"), view("approved", ticket="[DUYỆT] Bản cũ", decided_at=old), view("approved", kind="deal", ticket="[DUYỆT] Deal")])
+        self.store.add(eb._event("task:x", "research", "Content"), "failed")
+        self.store._run("UPDATE event SET updated=?", now.timestamp() - 60)
+        text = eb.morning_report(self.store, now)
+        for part in ("1. Duyệt 1 yêu cầu: Gửi D+0 — A\n", "2. Gửi tay rồi đóng, hoặc hủy 1 tin đã duyệt mà chưa gửi: Gửi D+0 — B\n", "KHÔNG gửi lại: Bản cũ", "3. Làm 1 việc đến hạn: Gọi A (trễ từ 26/12)\n",
+                     "VIỆC KHÁC\n- Kiểm tra 1 bước bị dừng: Content task:x", "1 deal đứng yên lâu: Deal cũ", "chưa có hạn: Gọi B", "cho 1 lead; để trống",
+                     "- 1 mốc nhắc khác", "- AWING: 1 lead (0 mới), đã gửi thư cho 0", "- Sell AI: 1 lead (1 mới), đã gửi thư cho 1 (1 mới)",
+                     "Deal đang mở: 2", "Chưa đặt mục tiêu"):
+            self.assertIn(part, text)
+        self.assertNotIn("DEMO", text)
+        self.assertLess(len(text), 3000)  # a notice is cut there
+
+        eb.collect(self.store, "schedule", eb.morning_events(now), baseline=False)
+        self.assertIsNone(self.store.next_turn())
+        with mock.patch.object(eb, "tell") as tell:
+            eb.run_direct(self.store)
+        self.assertIn("VIỆC CẦN LÀM", tell.call_args.args[3])
+        self.assertEqual(self.store.event("morning:2026-12-28")["state"], "done")
+
+    def test_review_is_mailed_to_the_person(self):
+        self.store.add(eb._event("service:x:review:2027-02-03", "review", eb.STRATEGY, client="A", when="giữa kỳ", plan="Pilot",
+                                 start="04/01/2027", end="04/03/2027", ask="nên đổi gì?"))
+        with mock.patch.object(eb, "tell") as tell:
+            omb = self.turn(self.START, (0, {"job": {}, "messages": [{"role": "bot", "kind": "text", "text": "Kết luận"}]}))
+        self.assertIn("khách thuê A, chạy từ 04/01/2027", omb.call_args_list[0].args[2])
+        self.assertIn("giữa kỳ: A", tell.call_args.args[2])
+        self.assertNotIn("tối đa 5 dòng", omb.call_args_list[0].args[2])
+
+    def test_lifecycle_has_nothing_to_do_once_content_made_the_chain(self):
+        for title, state in (("[LIFE] D+0 — X", "stale"), ("X [LIFE]", "done")):
+            self.store.add(eb._event(f"task:{state}", "mkt", eb.LIFECYCLE, task_id="t", lead_id="l"))
+            self.patch(eb.server, "_get", lambda _p, q, title=title: {"tasks": [{"title": title}][q["offset"]:], "tasks_count": 1})
+            self.turn(*(() if state == "stale" else (self.START, (0, {"job": {}}))))
+            self.assertEqual(self.store.event(f"task:{state}")["state"], state)
+
     def test_followup_waits_for_the_step_before_it(self):
         now = datetime(2026, 12, 30, 9, tzinfo=eb.TZ)
         tasks = [{"id": d, "lead": {"id": LEAD}, "due_date": due, "title": f"[LIFE] {d}"}
@@ -434,11 +489,10 @@ class Bridge(unittest.TestCase):
         self.assertEqual(due(sent, tasks=tasks[:1]), [])  # D+3 done, D+7 not due
 
     def test_scheduled_turn_that_failed_starts_over(self):
-        self.store.add(eb._event("morning:2026-12-28", "morning", eb.COACH))
+        self.store.add(eb._event("life:t:2026-12-28", "followup", eb.LIFECYCLE, task_id="t", lead_id="l"))
         omb = self.turn((0, {"threadId": "t", "since": 1}), (1, {"job": {}}))
-        self.assertNotIn("tối đa 5 dòng", omb.call_args_list[0].args[2])
         self.assertEqual(self.states(), {"2026-12-28": "queued"})
-        self.store.update("morning:2026-12-28", due=0)
+        self.store.update("life:t:2026-12-28", due=0)
         self.turn((0, {"threadId": "t2", "since": 1}), (0, {"job": {}}))
         self.assertEqual(self.states(), {"2026-12-28": "done"})
 
@@ -491,7 +545,7 @@ class Bridge(unittest.TestCase):
     def test_most_urgent_first(self):
         for key, action, data in (
             ("cold", "lead", {"score": 1}), ("best", "lead", {"score": 4}), ("begun", "research", {"score": 0}),
-            ("draft", "mkt", {}), ("hot", "lead", {"hot": True}), ("day", "morning", {}), ("deal", "won", {}),
+            ("draft", "mkt", {}), ("hot", "lead", {"hot": True}), ("day", "followup", {}), ("deal", "won", {}),
             ("fix", "rejected", {}), ("ask", "order", {}), ("answer", "reply", {}), ("answer2", "mail", {}),
         ):
             self.store.add(eb._event(f"k:{key}", action, "Bot", **data))
