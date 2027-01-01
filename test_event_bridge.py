@@ -32,6 +32,9 @@ def lead(id, **more):
     }
 
 
+REAL_NO_ADDRESS = eb.no_address
+
+
 class Bridge(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -431,9 +434,10 @@ class Bridge(unittest.TestCase):
             view("approved", ticket="[DUYỆT] Gửi D+0 — B", lead_id="b"), view("approved", ticket="[DUYỆT] Bản cũ", decided_at=old), view("approved", kind="deal", ticket="[DUYỆT] Deal")])
         self.store.add(eb._event("task:x", "research", "Content"), "failed")
         self.store._run("UPDATE event SET updated=?", now.timestamp() - 60)
+        self.store.set_meta("leads", json.dumps({"address": {"AWING": 3}}))
         text = eb.morning_report(self.store, now)
-        for part in ("1. Duyệt 1 yêu cầu: Gửi D+0 — A\n", "2. Gửi tay rồi đóng, hoặc hủy 1 tin đã duyệt mà chưa gửi: Gửi D+0 — B\n", "KHÔNG gửi lại: Bản cũ", "3. Làm 1 việc đến hạn: Gọi A (trễ từ 26/12)\n",
-                     "VIỆC KHÁC\n- Kiểm tra 1 bước bị dừng: Content task:x", "1 deal đứng yên lâu: Deal cũ", "chưa có hạn: Gọi B", "cho 1 lead; để trống",
+        for part in ("Địa chỉ bưu chính trong hồ sơ khách thuê, có rồi bot mới viết thư đầu: AWING (3 lead đang chờ)", "1. Duyệt 1 yêu cầu: Gửi D+0 — A\n", "2. Gửi tay rồi đóng, hoặc hủy 1 tin đã duyệt mà chưa gửi: Gửi D+0 — B\n", "KHÔNG gửi lại: Bản cũ", "3. Làm 1 việc đến hạn: Gọi A (trễ từ 26/12)\n",
+                     "VIỆC KHÁC\n- Điền dòng Địa chỉ", "\n- Kiểm tra 1 bước bị dừng: Content task:x", "1 deal đứng yên lâu: Deal cũ", "chưa có hạn: Gọi B", "cho 1 lead; để trống",
                      "- 1 mốc nhắc khác", "- AWING: 1 lead (0 mới), đã gửi thư cho 0", "- Sell AI: 1 lead (1 mới), đã gửi thư cho 1 (1 mới)",
                      "Deal đang mở: 2", "Chưa đặt mục tiêu"):
             self.assertIn(part, text)
@@ -507,6 +511,7 @@ class Bridge(unittest.TestCase):
             return {"tasks": rows[o:o + 50], "tasks_count": len(rows)}
 
         self.patch(eb.server, "_get", get)
+        self.patch(eb, "no_address", lambda client: False)
 
     def test_grades(self):
         for changes, want in (
@@ -529,12 +534,30 @@ class Bridge(unittest.TestCase):
             ("l0", "[RESEARCH]"), ("l1", "[RESEARCH]"), ("l1", "[MKT]"),
             ("l2", "[RESEARCH]"), ("l2", "[MKT]"), ("l2", "[LIFE]"))])
         events, counts = eb.lead_plan()
-        self.assertEqual(counts, {"hot": 0, "fit": 117, "thin": 1, "unset": 0})
+        self.assertEqual(counts, {"hot": 0, "fit": 117, "thin": 1, "unset": 0, "address": {}})
         self.assertEqual([(e["action"], e["bot"]) for e in events[:3]],
                          [("research", "Content"), ("mkt", eb.LIFECYCLE), ("lead", "Researcher")])
         self.assertEqual(len(events), 119)
         for e in events:
             eb.prompt(e["action"], e["data"])
+
+    def test_no_first_mail_without_the_postal_address(self):
+        rows = [lead("r"), lead("m"), lead("new"), lead("hot", last_enquiry_at="2026-12-30T00:00:00Z"),
+                lead("b", custom_fields={"khach_thue": "Công ty B"})]
+        self.crm(rows, [{"id": f"t-{i}", "title": f"{p} X", "lead": {"id": i}} for i, p in (
+            ("r", "[RESEARCH]"), ("m", "[MKT]"), ("hot", "[RESEARCH]"), ("b", "[RESEARCH]"))])
+        house = eb.server._lead_client(rows[0]) or eb.server._HOUSE
+        lines = {house: "[cần điền số nhà, đường, phường, thành phố]", "Công ty B": "1 Lê Lợi, Hà Nội"}
+        self.patch(eb, "no_address", REAL_NO_ADDRESS)
+        self.patch(eb.server, "_client_profile", lambda name: {"name": name, "profile": f"CHỮ KÝ\nĐịa chỉ bưu chính: {lines[name]}\n"})
+        events, counts = eb.lead_plan()
+        self.assertEqual([e["key"] for e in events], ["lead:new", "task:t-hot", "task:t-b"])
+        self.assertEqual(counts["address"], {house: 2})
+        lines[house] = ""
+        self.assertEqual(eb.lead_plan()[1]["address"], {house: 2})
+        lines[house] = "12 Trần Phú, Đà Nẵng"  # filled in: they go on
+        events, counts = eb.lead_plan()
+        self.assertEqual((len(events), counts["address"]), (5, {}))
 
     def pick(self, waiting=0, handoff=True):
         self.store.set_meta("waiting", waiting)

@@ -19,7 +19,7 @@ from typing import Any
 import mail_channel
 import server
 
-VERSION = "bản 7"
+VERSION = "bản 8"
 STEP, ANSWER = "step", "answer"
 APPROVE, RETURN, PERSON = "approve", "return", "person"
 SAYS = {APPROVE: "DUYỆT", RETURN: "TRẢ LẠI để sửa", PERSON: "CHUYỂN NGƯỜI"}
@@ -213,7 +213,8 @@ _REFERENCES = re.compile(
 # Not true of a mail that goes out by these rules.
 _PERSON_READS = re.compile(
     r"người (duyệt|kiểm tra|xem lại|đọc lại)|(duyệt|kiểm tra) bởi người|(person|human)s? (approve|review|check|read)\w*|human[- ](approv|review)\w*"
-    r"|(approved|reviewed|checked) by (a |our )?(person|human|people|team)", re.I)
+    r"|(approved|reviewed|checked) by (a |our |your )?(person|human|people|team)|\b(your|our) team (approve|review|sign)s?\b"
+    r"|\byou (approve|sign off)\b|(anh/chị|anh chị|đội (của )?(anh/chị|bên em|mình)) duyệt", re.I)
 _OBJECTS = re.compile(
     r"\b(sai (rồi|sự thật|thông tin|giá|tên)|không đúng|nhầm (người|công ty|tên|rồi)|làm phiền|spam|thư rác|tin rác|báo cáo vi phạm"
     r"|wrong|incorrect|not true|mislead\w+|junk|report you)\b", re.I)

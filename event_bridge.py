@@ -655,11 +655,14 @@ def morning_report(store: Store, now: datetime) -> str:
     later = [t["title"][7:].strip() for t in human if t not in due]
     halted = store._all(
         "SELECT * FROM event WHERE state IN ('failed', 'needs_human') AND updated>? ORDER BY updated DESC", since.timestamp())
+    address = json.loads(store.meta("leads") or "{}").get("address") or {}
     todo = [text for found, text in (
         (tickets["pending"], f"Duyệt {len(tickets['pending'])} yêu cầu: {some(tickets['pending'])}"),
         (unsent, f"Gửi tay rồi đóng, hoặc hủy {len(unsent)} tin đã duyệt mà chưa gửi: {some(unsent)}"),
         (due, f"Làm {len(due)} việc đến hạn: " + some([
             t["title"][7:].strip() + (f" (trễ từ {day(t['due_date'])})" if t["due_date"] < today else "") for t in due])),
+        (address, "Điền dòng Địa chỉ bưu chính trong hồ sơ khách thuê, có rồi bot mới viết thư đầu: "
+         + some([f"{name} ({n} lead đang chờ)" for name, n in address.items()])),
         (halted, f"Kiểm tra {len(halted)} bước bị dừng: " + some([f"{e['bot'] or 'hệ thống'} {e['key'][:60]}" for e in halted])),
         (old, f"Chuyển sang Rejected {len(old)} tin đã có bản mới gửi rồi, KHÔNG gửi lại: {some(old)}"),
         (stuck, f"Hỏi lại khách hoặc đóng {len(stuck)} deal đứng yên lâu: {some([d['name'] for d in stuck])}"),
@@ -741,9 +744,20 @@ def grade(lead: dict[str, Any]) -> tuple[str, int]:
     return "fit", score + {"HOT": 2, "WARM": 1}.get(lead["rating"], 0)
 
 
-def lead_plan() -> tuple[list[dict[str, Any]], dict[str, int]]:
+def no_address(client: str) -> bool:
+    """Whether the client's profile still lacks the postal address every first mail
+    must carry. Only a person can fill it in, so a bot would write in vain."""
+    try:
+        postal = server._client_line(server._client_profile(client)["profile"], "Địa chỉ bưu chính")
+    except ValueError:  # no such profile: the bot says so itself
+        return False
+    return not postal or bool(mail_channel.unfinished(postal))
+
+
+def lead_plan() -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """The next pipeline step of every lead that needs one, and how many leads
-    without research have which grade."""
+    without research have which grade; under "address" how many researched leads of
+    which client wait for its postal address."""
     tasks: dict[str, dict[str, str]] = {}  # prefix -> lead -> newest task
     for prefix in ("[RESEARCH]", "[MKT]", "[LIFE]"):
         tasks[prefix] = {}
@@ -752,6 +766,8 @@ def lead_plan() -> tuple[list[dict[str, Any]], dict[str, int]]:
             if lead and task["title"].strip().upper().startswith(prefix):
                 tasks[prefix].setdefault(lead, task["id"])
     events, counts = [], dict.fromkeys(("hot", "fit", "thin", "unset"), 0)
+    lacking: dict[str, bool] = {}
+    address: Counter[str] = Counter()
     for lead in {row["id"]: row for row in open_leads()}.values():
         (kind, score), id = grade(lead), lead["id"]
         if kind == "skip":
@@ -759,6 +775,13 @@ def lead_plan() -> tuple[list[dict[str, Any]], dict[str, int]]:
         data = {"lead_id": id, "hot": kind == "hot", "score": score}
         if id in tasks["[LIFE]"] or kind == "unset" and (id in tasks["[MKT]"] or id in tasks["[RESEARCH]"]):
             continue
+        if kind != "hot" and (id in tasks["[MKT]"] or id in tasks["[RESEARCH]"]):
+            client = server._lead_client(lead) or server._HOUSE
+            if client not in lacking:
+                lacking[client] = no_address(client)
+            if lacking[client]:  # goes on by itself once the address is there
+                address[client] += 1
+                continue
         if id in tasks["[MKT]"]:
             events.append(_event(f"task:{tasks['[MKT]'][id]}", "mkt", LIFECYCLE, task_id=tasks["[MKT]"][id], **data))
         elif id in tasks["[RESEARCH]"]:
@@ -767,7 +790,7 @@ def lead_plan() -> tuple[list[dict[str, Any]], dict[str, int]]:
             counts[kind] += 1
             if kind in ("hot", "fit"):
                 events.append(_event(f"lead:{id}", "lead", "Researcher", **data))
-    return events, counts
+    return events, {**counts, "address": dict(address)}
 
 
 def urgency(event: dict[str, Any]) -> tuple[int, int]:
@@ -1814,6 +1837,8 @@ def status(store: Store) -> None:
     if leads := json.loads(store.meta("leads") or "null"):
         print(f"leads without research: {leads['hot']} hot, {leads['fit']} fit, {leads['thin']} need details, "
               f"{leads.get('unset', 0)} without a client (\"Khách thuê\" is empty)")
+        for name, n in (leads.get("address") or {}).items():
+            print(f"first mail on hold: {name} has no postal address in its profile, {n} researched leads wait")
     cfg = mail_channel.config()
     if cfg.on:
         read = float(store.meta("mail_read") or 0)

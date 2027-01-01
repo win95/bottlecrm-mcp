@@ -177,6 +177,8 @@ class Layer1(unittest.TestCase):
             ("Đây là", "Dữ liệu của anh/chị không rời máy chủ. Đây là", "C9"), ("Đây là", "[cần điền] Đây là", "C9"),
             ("Đây là", "Theo hồ sơ khách thuê. Đây là", "C9"), ("Đây là", "Ngày mai em gọi. Đây là", "C18"),
             ("Đây là", "Thư nào cũng có người duyệt trước khi gửi. Đây là", "C9"),
+            ("Đây là", "Anh/chị duyệt từng thư trước khi gửi. Đây là", "C9"),
+            ("Đây là", "We draft, and your team approves every send. Đây là", "C9"),
             ("Sell AI", "Sell-ai", "C13"),
         ):
             self.verdict(case(view=view(content=PRICE.replace(old, new))), rules.RETURN, *names)
