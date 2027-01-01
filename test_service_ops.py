@@ -1,0 +1,307 @@
+"""Run: .venv/bin/python -m unittest test_service_ops   (no CRM or bot needed)"""
+
+import tempfile
+import unittest
+from datetime import date, datetime
+from unittest import mock
+
+import event_bridge as eb
+import service_ops as so
+
+TERMS = """
+Gói: Pilot
+Ngày bắt đầu: 2027-01-11
+Thời hạn: 60 ngày
+Tiền tệ: VND
+Phí triển khai: 6.000.000
+Phí duy trì mỗi tháng: 10.000.000
+Phí mỗi cuộc hẹn: 1.500.000
+Tệp khách hàng: Công ty logistics ở TP.HCM
+Ngôn ngữ: Tiếng Việt
+Thị trường: Việt Nam
+Lead mới mỗi tuần: 10
+Người nhận báo cáo: Chị Lan, lan@a.vn
+"""
+PROFILE = "Bán cho ai: logistics\nGiá: liên hệ\nLời mời: gọi 15 phút\nTên gửi thư: Lan, Công ty A\nĐịa chỉ bưu chính: 1 Lê Lợi, TP.HCM"
+
+
+def terms(**changes):
+    """TERMS with some lines changed; None takes a line out."""
+    lines = []
+    for line in TERMS.strip().splitlines():
+        label = line.partition(":")[0]
+        value = changes.pop(label, line.partition(": ")[2])
+        if value is not None:
+            lines.append(f"{label}: {value}")
+    return "\n".join([*lines, *(f"{k}: {v}" for k, v in changes.items())])
+
+
+def contract(**changes):
+    return so.read_contract("Công ty A", "k1", terms(**changes))
+
+
+def lead(id, status=None, day=None, minutes=None, client="Công ty A", **more):
+    return {
+        "id": id, "title": id, "company_name": f"Cty {id}", "created_at": "2027-01-12T03:00:00Z", "marketing_consent": "",
+        "custom_fields": {"khach_thue": client, "sql_status": status, "sql_meeting_date": day, "sql_minutes": minutes}, **more,
+    }
+
+
+class Terms(unittest.TestCase):
+    def test_good_contract(self):
+        c = contract()
+        self.assertEqual(c.problems, [])
+        self.assertEqual((c.plan, c.setup, c.monthly, c.meeting), ("Pilot", 6_000_000, 10_000_000, 1_500_000))
+        self.assertEqual(c.periods(), [(date(2027, 1, 11), date(2027, 2, 9)), (date(2027, 2, 10), date(2027, 3, 11))])
+        self.assertEqual(len(contract(**{"Thời hạn": "90 ngày"}).periods()), 3)
+
+    def test_months(self):
+        c = contract(**{"Gói": "growth", "Ngày bắt đầu": "31/01/2027", "Thời hạn": "3 tháng"})
+        self.assertEqual(c.problems, [])
+        self.assertEqual([p[0] for p in c.periods()], [date(2027, 1, 31), date(2027, 2, 28), date(2027, 3, 31)])
+        self.assertEqual(c.end, date(2027, 4, 29))
+        for (_, a), (b, _) in zip(c.periods(), c.periods()[1:]):
+            self.assertEqual((b - a).days, 1)
+
+    def test_unclear_terms_stop_everything(self):
+        for changes in (
+            {"Phí mỗi cuộc hẹn": "1,2–1,8 triệu"}, {"Phí mỗi cuộc hẹn": "1,5 triệu"}, {"Phí mỗi cuộc hẹn": None},
+            {"Phí mỗi cuộc hẹn": "[số tiền]"}, {"Gói": "Premium"}, {"Thời hạn": "6 tháng"}, {"Ngày bắt đầu": "tuần sau"},
+            {"Tệp khách hàng": "Logistics; Kho bãi"}, {"Ngôn ngữ": "Tiếng Việt; Tiếng Anh"}, {"Lead mới mỗi tuần": "50"}, {"Tiền tệ": "EUR"},
+        ):
+            self.assertEqual(len(contract(**changes).problems), 1, changes)
+
+    def test_amounts(self):
+        for text, value in (("1.500.000", 1_500_000), ("1,500 USD", 1500), ("150", 150), ("6.000.000 VNĐ", 6_000_000)):
+            self.assertEqual(so._amount(text), value)
+        for text in ("1.5", "1,5 triệu", "9-12", "1.500.00", ""):
+            self.assertRaises(ValueError, so._amount, text)
+
+    def test_workdays_skip_weekends_and_days_off(self):
+        self.assertEqual(so.add_workdays(date(2027, 1, 15), 2), date(2027, 1, 19))  # Friday -> Tuesday
+        self.assertEqual(so.add_workdays(date(2027, 1, 15), 2, frozenset({date(2027, 1, 18)})), date(2027, 1, 20))
+
+
+class Service(unittest.TestCase):
+    def setUp(self):
+        dir = tempfile.TemporaryDirectory()
+        self.addCleanup(dir.cleanup)
+        self.store = eb.Store(f"{dir.name}/e.db")
+        so.prepare(self.store)
+        self.articles = [{"id": "k1", "title": "[HỢP ĐỒNG] Công ty A", "status": "approved", "is_published": False, "description": TERMS}]
+        self.profiles = [{"id": "k2", "title": "[KHÁCH THUÊ] Công ty A", "description": PROFILE}]
+        self.leads, self.converted, self.talks = [], [], {}
+        self.docs, self.tasks, self.mails = [], [], []
+        for target, value in (
+            ("_get", self.get),
+            ("crm_create_document", lambda title, content, shared_to: self.docs.append((title, content)) or {"id": "d1"}),
+            ("crm_create_task", lambda title, text, **_more: self.tasks.append((title, text))),
+            ("_find_created_task", lambda title: next((t for t in self.tasks if t[0] == title), None)),
+        ):
+            p = mock.patch.object(so.server, target, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def get(self, path, params=None):
+        params = params or {}
+        if path == "/api/cases/solutions/":
+            return {"results": self.articles if params["search"] == so.ARTICLE else self.profiles}
+        if path == "/api/leads/":
+            at = params["offset"]
+            return {"open_leads": {"open_leads": self.leads[at:at + 50]}, "close_leads": {"close_leads": []}}
+        if path == "/api/interactions/":
+            return {"interactions": self.talks.get(params["lead"], [])}
+        for x in self.leads + self.converted:
+            if path == f"/api/leads/{x['id']}/":
+                return {"lead_obj": x}
+        raise RuntimeError("404 not found")
+
+    def events(self, *when):
+        return {k.split(":", 2)[-1] if a == "service" else a: (a, b, d)
+                for k, a, b, d in so.events(self.store, datetime(*when, tzinfo=so.server._TZ))}
+
+    def do(self, today, **data):
+        return so.handle(self.store, {"client": "Công ty A", **data}, lambda *m: self.mails.append(m), today)
+
+    def fees(self, period, today):
+        self.docs.clear()
+        self.do(today, step="fees", period=period)
+        return self.docs[0][1]
+
+    def test_only_an_approved_unpublished_contract_counts(self):
+        self.articles[0]["status"] = "reviewed"
+        self.assertEqual(so.contracts(), [])
+        self.articles[0].update(status="approved", is_published=True)
+        self.assertEqual(len(so.contracts()[0].problems), 1)
+        self.articles[0]["is_published"] = False
+        self.articles.append(dict(self.articles[0], title="[hợp đồng] công ty a"))
+        self.assertEqual(len(so.contracts()[0].problems), 1)
+        self.assertEqual(so.ARTICLE, so.server._CONTRACT_ARTICLE)
+        self.assertRaises(ValueError, so.server.crm_create_kb, "[HỢP ĐỒNG] Công ty A", "x")
+
+    def test_check_names_what_is_missing(self):
+        self.assertEqual(so.check(contract())[0], [])
+        self.assertTrue(any("7–11%" in n for n in so.check(contract())[1]), so.check(contract())[1])
+        self.profiles[0]["description"] = PROFILE.replace("1 Lê Lợi, TP.HCM", "[địa chỉ]")
+        self.assertIn("Địa chỉ bưu chính", so.check(contract())[0][0])
+        self.profiles.clear()
+        self.assertEqual(len(so.check(contract())[0]), 1)
+        notes = so.check(contract(**{"Ngôn ngữ": "Tiếng Nhật", "Thị trường": "Nhật Bản", "Phí mỗi cuộc hẹn": "900.000"}))[1]
+        self.assertEqual([any(w in n for n in notes) for w in ("Tiếng Nhật", "Nhật Bản", "900.000")], [True] * 3)
+
+    def test_events_follow_the_calendar(self):
+        self.assertEqual(set(self.events(2027, 1, 8, 9)) - {"campaign"}, {k for k in self.events(2027, 1, 8, 9) if k.startswith("ready")})
+        self.assertNotIn("campaign", self.events(2027, 1, 8, 9))  # not started yet
+        first = self.events(2027, 1, 11, 9)
+        self.assertEqual(first["campaign"][1:], ("Prospector", {"client": "Công ty A", "count": 10, "audience": "Công ty logistics ở TP.HCM"}))
+        self.assertFalse([k for k in first if k.startswith("week")])
+        self.assertIn("week:2027-01-11", self.events(2027, 1, 20, 9))  # Monday was missed
+        self.assertNotIn("fees:2027-01-11", self.events(2027, 2, 11, 9))  # the client may still object
+        self.assertIn("fees:2027-01-11", self.events(2027, 2, 12, 9))
+        self.assertIn("end:2027-03-11", self.events(2027, 3, 1, 9))
+        after = self.events(2027, 3, 16, 9)
+        self.assertNotIn("campaign", after)
+        self.assertIn("fees:2027-02-10", after)
+        self.assertIn("week:2027-03-08", after)
+
+    def test_no_search_while_something_is_missing_or_abroad(self):
+        self.profiles.clear()
+        self.assertNotIn("campaign", self.events(2027, 1, 11, 9))
+        self.profiles.append({"id": "k2", "title": "[KHÁCH THUÊ] Công ty A", "description": PROFILE})
+        self.articles[0]["description"] = terms(**{"Thị trường": "Việt Nam; Mỹ"})
+        self.assertNotIn("campaign", self.events(2027, 1, 11, 9))
+        self.articles[0]["description"] = terms(**{"Gói": None})
+        self.assertTrue(all(k.startswith("ready") for k in self.events(2027, 1, 20, 9)))
+
+    def test_meeting_states(self):
+        c, today = contract(), date(2027, 1, 20)  # a Wednesday
+        for status, day, minutes, state in (
+            ("booked", "2027-01-20", None, "upcoming"), ("booked", "2027-01-19", None, "unrecorded"), ("no_show", "2027-01-19", None, "no_show"),
+            ("held", "2027-01-18", 30, "open"), ("held", "2027-01-15", 30, "lapsed"), ("held", "2027-01-18", 14, "short"),
+            ("qualified", "2027-01-18", 15, "qualified"), ("qualified", "2027-01-18", None, "unproven"), ("rejected", "2027-01-18", 30, "rejected"),
+        ):
+            self.assertEqual([m.state for m in so.meetings(c, [lead("x", status, day, minutes)], today)], [state], (status, day, minutes))
+        self.assertEqual(so.meetings(c, [lead("x", "qualified", "2027-01-10", 30), lead("y")], today), [])
+
+    def test_fees(self):
+        self.leads = [
+            lead("a", "qualified", "2027-01-20", 30), lead("b", "no_show", "2027-01-21"), lead("c", "held", "2027-02-09", 40),
+            lead("d", "qualified", "2027-02-11", 30), lead("e", "qualified", "2027-01-22", 30, client="Công ty B"),
+            lead("f", "qualified", "2027-01-22", 30, title="[DEMO] f"),
+        ]
+        text = self.fees("2027-01-11", date(2027, 2, 12))
+        self.assertIn("1 × 1.500.000 VND | 1.500.000 VND", text)
+        self.assertIn("**17.500.000 VND**", text)  # 6 + 10 + 1.5
+        self.assertIn("Cty b", text)
+        for other in ("Cty c", "Cty d", "Cty e", "Cty f"):
+            self.assertNotIn(other, text)
+        self.assertEqual(self.fees("2027-01-11", date(2027, 2, 12)), text)  # the same when tried again
+        self.assertEqual(len(self.tasks), 1)
+        # Settled late: charged in the next statement, and only there.
+        self.leads[2]["custom_fields"]["sql_status"] = "qualified"
+        text = self.fees("2027-02-10", date(2027, 3, 16))
+        self.assertIn("**13.000.000 VND**", text)  # 10 + 2 × 1.5, no setup fee again
+        self.assertNotIn("Cty a", text)
+        # Taken back after it was charged: a person is told, the client's text is not touched.
+        self.leads[0]["custom_fields"]["sql_status"] = "rejected"
+        self.do(date(2027, 3, 16), step="week", monday="2027-03-08")
+        self.assertIn("Cty a đã tính phí", self.tasks[-1][1])
+        self.assertNotIn("đã tính phí", self.docs[-1][1])
+
+    def test_converted_lead_is_still_charged(self):
+        self.leads = [lead("a", "qualified", "2027-01-20", 30)]
+        self.events(2027, 1, 20, 9)
+        self.leads, self.converted = [], self.leads
+        self.assertIn("**17.500.000 VND**", self.fees("2027-01-11", date(2027, 2, 12)))
+        with mock.patch.object(so.server, "_get", side_effect=RuntimeError("500")):
+            self.assertRaises(RuntimeError, so.read_leads, self.store)
+
+    def test_looking_charges_nothing(self):
+        c, rows = contract(), [lead("a", "qualified", "2027-01-20", 30)]
+        self.assertEqual(len(so.fee_lines(self.store, c, rows, c.periods()[0], date(2027, 2, 1), keep=False)), 1)
+        self.assertEqual(self.store._all("SELECT * FROM service_fee"), [])
+
+    def test_cap(self):
+        self.articles[0]["description"] = terms(**{"Trần phí cuộc hẹn mỗi kỳ": "2.000.000"})
+        self.leads = [lead("a", "qualified", "2027-01-20", 30), lead("b", "qualified", "2027-01-20", 30)]
+        self.assertIn("**18.000.000 VND**", self.fees("2027-01-11", date(2027, 2, 12)))  # 6 + 10 + 2
+
+    def test_week_report(self):
+        self.leads = [lead("a", "held", "2027-01-15", 30, title="bí mật nội bộ"), lead("b", created_at="2027-01-18T20:00:00Z")]
+        self.talks = {"a": [{"direction": d, "created_at": f"2027-01-{n}T03:00:00Z"} for d, n in (("outbound", 12), ("outbound", 13), ("inbound", 14))]}
+        self.do(date(2027, 1, 18), step="week", monday="2027-01-11")
+        name, text = self.docs[0]
+        self.assertEqual(name, "Báo cáo tuần Công ty A, 11/01/2027 đến 17/01/2027")
+        for row in ("Công ty mới trong danh sách | 1 | 1", "Công ty đã liên hệ | 1 | 1", "Công ty đã phản hồi | 1 | 1", "Cuộc hẹn đã diễn ra | 1 | 1"):
+            self.assertIn(row, text)
+        self.assertIn("Cty a, 15/01/2027: đã họp 30 phút, anh/chị phản hồi trước hết ngày 19/01/2027", text)
+        self.assertNotIn("bí mật", text)
+        self.assertIn("lan@a.vn", self.tasks[0][1])
+        self.assertIn(text, self.mails[0][2])
+
+    def test_report_in_english(self):
+        self.articles[0]["description"] = terms(**{"Ngôn ngữ báo cáo": "en"})
+        self.leads = [lead("a", "no_show", "2027-01-15")]
+        self.do(date(2027, 1, 18), step="week", monday="2027-01-11")
+        self.assertIn("no-show, no fee", self.docs[0][1])
+        self.assertNotRegex(self.docs[0][1].replace("Công ty A", ""), r"[ăâđêôơưạảấầẩậắằặẹẻếềểệỉịọỏốồổộớờởợụủứừửựỳỵ]")
+        self.assertEqual(so.WORDS["vi"].keys(), so.WORDS["en"].keys())
+
+    def test_a_long_report_is_not_mailed_in_part(self):
+        self.leads = [lead(f"n{n}", "no_show", "2027-01-15") for n in range(80)]
+        self.do(date(2027, 1, 18), step="week", monday="2027-01-11")
+        self.assertNotIn("NỘI DUNG GỬI KHÁCH", self.mails[0][2])
+        self.assertEqual(self.docs[0][1].count("Cty n"), 80)
+
+    def test_ready_tells_the_person(self):
+        self.do(date(2027, 1, 8), step="ready")
+        self.assertEqual(self.tasks, [])
+        self.assertIn("đủ điều kiện", self.mails[0][1])
+        self.profiles.clear()
+        self.do(date(2027, 1, 8), step="ready")
+        self.assertIn("[HUMAN] Bổ sung để chạy", self.tasks[0][0])
+
+    def test_order_from_the_site_reaches_a_person(self):
+        asked = {"last_enquiry_at": "2027-01-04T02:00:00Z", "phone": "0901 234 567", "first_name": "Lan", "last_name": "Trần"}
+        self.leads = [lead("a", client="", **asked), lead("b", client=""), lead("c", client="", **{**asked, "title": "[DEMO] c"})]
+        found = [(k, d) for k, _, _, d in so.orders(self.leads)]
+        self.assertEqual([k for k, _ in found], ["service:order:a:2027-01-04T02:00:00Z"])
+        self.talks["a"] = [{"direction": "inbound", "created_at": "2027-01-04T02:00:00Z", "body": "Nhu cầu: Đăng ký Pilot 60 ngày"}]
+        for _ in range(2):  # tried again: still one task
+            so.handle(self.store, found[0][1], lambda *m: self.mails.append(m), date(2027, 1, 4))
+        self.assertEqual(len(self.tasks), 1)
+        for part in ("Lan Trần", "0901 234 567", "Pilot 60 ngày"):
+            self.assertIn(part, self.tasks[0][1])
+        self.assertIn("Cty a", self.mails[0][1])
+        self.leads[0]["last_enquiry_at"] = "2027-01-09T02:00:00Z"  # writes again
+        self.assertNotEqual([k for k, *_ in so.orders(self.leads)][0], found[0][0])
+
+    # in the bridge
+    def test_bridge_runs_it_once_and_survives_a_bad_contract(self):
+        now = datetime(2027, 1, 11, 9, tzinfo=so.server._TZ)
+        clock = mock.Mock(wraps=datetime)
+        clock.now.return_value = now
+        quiet = {n: lambda *_a: iter(()) for n in ("reply_events", "followup_events", "won_events", "ticket_events", "morning_events")}
+        with mock.patch.multiple(eb, datetime=clock, approvals=lambda: [], lead_plan=lambda: ([], {}), open_leads=lambda: iter(self.leads), **quiet):
+            eb.poll_once(self.store, True)
+            self.store.set_meta("service_read", 0)
+            eb.poll_once(self.store, True)
+            self.assertEqual(sorted(e["action"] for e in self.store.recent(9)), ["campaign", "service"])
+            self.store.set_meta("service_read", 0)
+            with mock.patch.object(so, "contracts", side_effect=RuntimeError("x")):
+                eb.poll_once(self.store, True)
+        eb.run_direct(self.store)
+        self.assertEqual({e["action"]: e["state"] for e in self.store.recent(9)}, {"service": "done", "campaign": "queued"})
+
+    def test_campaign_waits_for_the_person_and_names_the_client(self):
+        self.store.add(eb._event("campaign:x:1", "campaign", "Prospector", client="Công ty A", count=10, audience="Logistics"))
+        self.store.set_meta("waiting", eb.MAX_WAITING)
+        self.assertIsNone(self.store.next_turn(eb.may_start(self.store)))
+        self.store.set_meta("waiting", 0)
+        event = self.store.next_turn(eb.may_start(self.store))
+        text = eb.prompt("campaign", eb.json.loads(event["data"]))
+        self.assertIn('tối đa 10 lead, client="Công ty A"', text)
+
+
+if __name__ == "__main__":
+    unittest.main()

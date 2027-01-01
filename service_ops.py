@@ -1,0 +1,667 @@
+"""The service a client company pays for: its contract, weekly report and fees.
+
+The terms of each client are in one Knowledge base article, "[HỢP ĐỒNG] <name>", one
+"Label: value" per line (crm-agent-runtime/templates/HOP_DONG.md). It counts only once
+an ADMIN has approved it, which no bot can do. It is kept apart from the profile
+"[KHÁCH THUÊ] <name>", because what the client pays us must never reach the bots that
+write to the client's customers.
+
+The event bridge calls `events` now and then and `handle` for each event. Everything
+here is plain arithmetic on CRM records, without a bot turn; only the weekly search for
+new leads starts one. Nothing is sent to a client: reports and fee statements become a
+Document and a [HUMAN] task, and a person sends them. A meeting is charged only when a
+person marked it "Đạt" in the CRM.
+
+    docker exec crm-stack-event-bridge python service_ops.py             every contract
+    docker exec crm-stack-event-bridge python service_ops.py check NAME  what is missing before the start
+    docker exec crm-stack-event-bridge python service_ops.py report NAME [YYYY-MM-DD]  the week of that day
+    docker exec crm-stack-event-bridge python service_ops.py fees NAME   the fees of the running period so far
+These only print.
+"""
+
+from __future__ import annotations
+
+import calendar
+import hashlib
+import json
+import re
+import sys
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from typing import Any
+
+import mail_channel
+import server
+
+ARTICLE = "[HỢP ĐỒNG]"  # crm_create_kb refuses this title to bots
+MIN_MINUTES = 15  # a shorter meeting is not a qualified one, as sell-ai.store says
+OBJECTION_DAYS = 2  # "48 giờ làm việc", read as two working days; a contract may say otherwise
+MAX_NEW_LEADS = 20  # a week, the most crm-ai-prospect takes in one round
+REMIND_BEFORE = timedelta(days=14)
+BOT_LANGUAGES = {"tiếng việt", "vietnamese", "vi", "tiếng anh", "english", "en"}
+AT_HOME = re.compile(r"việt nam|viet ?nam|toàn quốc", re.I)
+
+
+@dataclass(frozen=True)
+class Plan:
+    """What sell-ai.store says about a plan. Amounts are starting prices there, so a
+    contract outside them is worth a second look and not an error."""
+
+    terms: tuple[str, ...]
+    audiences: int | None
+    languages: int | None
+    currency: str
+    setup: tuple[int, int]
+    monthly: tuple[int, int]
+    meeting: tuple[int, int]
+
+
+M = 1_000_000
+PLANS = {
+    "Pilot": Plan(("60 ngày", "90 ngày"), 1, 1, "VND", (5 * M, 8 * M), (9 * M, 12 * M), (1_200_000, 1_800_000)),
+    "Growth": Plan(tuple(f"{n} tháng" for n in range(3, 7)), 3, 2, "VND", (10 * M, 15 * M), (18 * M, 25 * M), (1_500_000, 2_500_000)),
+    "Scale": Plan(tuple(f"{n} tháng" for n in range(6, 13)), None, None, "VND", (20 * M, 30 * M), (35 * M, 45 * M), (2 * M, 3 * M)),
+    "Global": Plan(("60 ngày", "90 ngày", *(f"{n} tháng" for n in range(3, 7))), None, None, "USD", (800, 1200), (1500, 2500), (150, 300)),
+}
+
+
+@dataclass
+class Contract:
+    client: str
+    article_id: str
+    text: str
+    plan: str = ""
+    start: date | None = None
+    term: str = ""
+    currency: str = "VND"
+    setup: int = 0
+    monthly: int = 0
+    meeting: int = 0
+    cap: int | None = None  # the most a period's meetings may cost
+    audiences: list[str] = field(default_factory=list)
+    languages: list[str] = field(default_factory=list)
+    markets: str = ""
+    new_leads: int = 0
+    report_to: str = ""
+    report_in: str = "vi"
+    days_off: frozenset[date] = frozenset()
+    objection_days: int = OBJECTION_DAYS
+    problems: list[str] = field(default_factory=list)  # with any of these nothing runs
+
+    def periods(self) -> list[tuple[date, date]]:
+        """Billing periods: 30 days each in a term of days, else calendar months."""
+        count, unit = self.term.split()
+        if unit == "ngày":
+            days = [self.start + timedelta(days=30 * n) for n in range(int(count) // 30 + 1)]
+        else:
+            days = [add_months(self.start, n) for n in range(int(count) + 1)]
+        return [(a, b - timedelta(days=1)) for a, b in zip(days, days[1:])]
+
+    @property
+    def end(self) -> date:
+        return self.periods()[-1][1]
+
+    def runs_on(self, day: date) -> bool:
+        return not self.problems and self.start <= day <= self.end
+
+
+def add_months(day: date, months: int) -> date:
+    year, month = divmod(day.year * 12 + day.month - 1 + months, 12)
+    return date(year, month + 1, min(day.day, calendar.monthrange(year, month + 1)[1]))
+
+
+def add_workdays(day: date, count: int, off: frozenset[date] = frozenset()) -> date:
+    while count > 0:
+        day += timedelta(days=1)
+        if day.weekday() < 5 and day not in off:
+            count -= 1
+    return day
+
+
+# --- Reading the contracts -----------------------------------------------------------
+
+
+def _amount(text: str) -> int:
+    """A whole amount such as 1.500.000 or 1,500. Anything that could be read in two
+    ways ("1,5 triệu", "9–12 triệu") is refused."""
+    number = re.sub(r"\s*(vnđ|vnd|đồng|đ|usd|\$)\s*", "", text.strip(), flags=re.I)
+    if not re.fullmatch(r"\d+|\d{1,3}(\.\d{3})+|\d{1,3}(,\d{3})+", number):
+        raise ValueError(f"\"{text}\" không phải một số tiền cụ thể, ví dụ 1.500.000")
+    return int(re.sub(r"[.,]", "", number))
+
+
+def _day(text: str) -> date:
+    for form in ("%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(text.strip(), form).date()
+        except ValueError:
+            pass
+    raise ValueError(f"\"{text}\" không phải một ngày, ví dụ 2027-01-11")
+
+
+def _several(text: str) -> list[str]:
+    return [" ".join(part.split()) for part in text.split(";") if part.strip()]
+
+
+def read_contract(client: str, article_id: str, text: str) -> Contract:
+    c = Contract(client, article_id, text)
+
+    def take(name: str, label: str, parse: Callable[[str], Any], required: bool = True) -> None:
+        value = server._client_line(text, label)
+        if not value or mail_channel.unfinished(value):
+            if required:
+                c.problems.append(f"hợp đồng chưa điền \"{label}\"")
+            return
+        try:
+            setattr(c, name, parse(value))
+        except ValueError as exc:
+            c.problems.append(f"{label}: {exc}")
+
+    def plan(value: str) -> str:
+        known = {p.lower(): p for p in PLANS}
+        if value.lower() not in known:
+            raise ValueError(f"không có gói \"{value}\", chỉ có {', '.join(PLANS)}")
+        return known[value.lower()]
+
+    def currency(value: str) -> str:
+        if value.upper() not in ("VND", "USD"):
+            raise ValueError("chỉ nhận VND hoặc USD")
+        return value.upper()
+
+    def count(most: int) -> Callable[[str], int]:
+        def parse(value: str) -> int:
+            if not value.isdigit() or int(value) > most:
+                raise ValueError(f"phải là số từ 0 đến {most}")
+            return int(value)
+        return parse
+
+    def language(value: str) -> str:
+        if value.lower() not in ("vi", "en"):
+            raise ValueError("chỉ nhận vi hoặc en")
+        return value.lower()
+
+    take("plan", "Gói", plan)
+    take("start", "Ngày bắt đầu", _day)
+    take("term", "Thời hạn", lambda v: " ".join(v.lower().split()))
+    take("currency", "Tiền tệ", currency)
+    take("setup", "Phí triển khai", _amount)
+    take("monthly", "Phí duy trì mỗi tháng", _amount)
+    take("meeting", "Phí mỗi cuộc hẹn", _amount)
+    take("cap", "Trần phí cuộc hẹn mỗi kỳ", _amount, required=False)
+    take("audiences", "Tệp khách hàng", _several)
+    take("languages", "Ngôn ngữ", _several)
+    take("markets", "Thị trường", str)
+    take("new_leads", "Lead mới mỗi tuần", count(MAX_NEW_LEADS))
+    take("report_to", "Người nhận báo cáo", str)
+    take("report_in", "Ngôn ngữ báo cáo", language, required=False)
+    take("days_off", "Ngày nghỉ", lambda v: frozenset(map(_day, _several(v))), required=False)
+    take("objection_days", "Số ngày làm việc để từ chối", count(10), required=False)
+    if c.plan and c.term:
+        known = PLANS[c.plan]
+        if c.term not in known.terms:
+            c.problems.append(f"gói {c.plan} có thời hạn {', '.join(known.terms)}, không phải \"{c.term}\"")
+        for have, most, what in ((c.audiences, known.audiences, "tệp khách hàng"), (c.languages, known.languages, "ngôn ngữ")):
+            if most and len(have) > most:
+                c.problems.append(f"gói {c.plan} có tối đa {most} {what}, hợp đồng ghi {len(have)}")
+    return c
+
+
+def contracts() -> list[Contract]:
+    """The approved ones."""
+    found: dict[str, Contract] = {}
+    for row in server._kb_rows(server._get("/api/cases/solutions/", {"search": ARTICLE, "status": "approved", "limit": 100})):
+        title = str(row.get("title") or "").strip()
+        if not title.upper().startswith(ARTICLE) or row.get("status") != "approved":
+            continue
+        name = title[len(ARTICLE):].strip()
+        c = read_contract(name, str(row["id"]), row.get("description") or "")
+        if row.get("is_published"):
+            c.problems.append("bài hợp đồng đang được xuất bản, hãy bỏ xuất bản (Unpublish) vì bài này có phí của khách")
+        if other := found.get(server._norm(name)):
+            other.problems.append("có hai bài hợp đồng cùng tên khách này, hãy bỏ một bài")
+            continue
+        found[server._norm(name)] = c
+    return list(found.values())
+
+
+def find(name: str) -> Contract:
+    known = contracts()
+    for c in known:
+        if server._norm(c.client) == server._norm(name):
+            return c
+    raise SystemExit(f"Không có hợp đồng đã duyệt của \"{name}\". Đang có: {', '.join(c.client for c in known) or 'chưa có hợp đồng nào'}")
+
+
+def check(c: Contract) -> tuple[list[str], list[str]]:
+    """What keeps this client from starting, and what a person should know."""
+    problems, notes = list(c.problems), []
+    try:
+        profile = server._client_profile(c.client)["profile"]
+    except ValueError:
+        problems.append(f"chưa có đúng một bài \"{server._CLIENT_ARTICLE} {c.client}\" trong Knowledge base")
+        profile = None
+    if profile is not None:
+        for label in ("Tên gửi thư", "Địa chỉ bưu chính"):
+            value = server._client_line(profile, label)
+            if not value or mail_channel.unfinished(value):
+                problems.append(f"hồ sơ khách thuê chưa điền \"{label}\", nên thư đầu tiên không gửi được")
+        for part in ("Bán cho ai", "Giá", "Lời mời"):
+            if part.lower() not in profile.lower():
+                notes.append(f"không thấy mục \"{part}\" trong hồ sơ khách thuê")
+    if other := [x for x in c.languages if x.lower() not in BOT_LANGUAGES]:
+        notes.append(f"hệ thống chỉ tự viết và trả lời bằng tiếng Việt và tiếng Anh: {', '.join(other)} cần người viết hoặc soát từng thư")
+    if c.markets and not AT_HOME.fullmatch(c.markets.strip()):
+        notes.append(f"nguồn tìm khách tự động chỉ có công ty ở Việt Nam: thị trường \"{c.markets}\" cần danh sách công ty do người đưa vào")
+    if c.plan in PLANS:
+        known = PLANS[c.plan]
+        for what, value, (low, high) in (
+            ("phí triển khai", c.setup, known.setup), ("phí duy trì", c.monthly, known.monthly), ("phí mỗi cuộc hẹn", c.meeting, known.meeting),
+        ):
+            if value and c.currency == known.currency and not low <= value <= high:
+                notes.append(f"{what} {money(value, c.currency)} nằm ngoài khoảng trên sell-ai.store ({money(low)}–{money(high, c.currency)})")
+        if c.currency != known.currency:
+            notes.append(f"sell-ai.store ghi giá gói {c.plan} bằng {known.currency}, hợp đồng dùng {c.currency}")
+        if c.plan == "Scale" and c.cap is None:
+            notes.append("gói Scale hứa có trần phí, hợp đồng chưa ghi \"Trần phí cuộc hẹn mỗi kỳ\"")
+    if c.new_leads and not c.problems:
+        leads = c.new_leads * round(((c.end - c.start).days + 1) / 7)
+        text = f"{c.new_leads} lead mỗi tuần là khoảng {leads} lead trong cả thời hạn"
+        if c.plan == "Pilot":
+            text += f"; để có 6–10 cuộc hẹn thì {600 / leads:.0f}–{1000 / leads:.0f}% số lead phải thành cuộc hẹn"
+        notes.append(text)
+    elif not c.problems:
+        notes.append("\"Lead mới mỗi tuần\" là 0: hệ thống không tự tìm khách mới, người phải nhập lead")
+    return problems, notes
+
+
+# --- Leads and meetings -----------------------------------------------------------------
+
+
+def prepare(store: Any) -> None:
+    store._run("CREATE TABLE IF NOT EXISTS service_lead (lead TEXT PRIMARY KEY)")
+    # One row per lead: a client never pays twice for the same company by itself.
+    store._run(
+        "CREATE TABLE IF NOT EXISTS service_fee (client TEXT NOT NULL, lead TEXT NOT NULL, period TEXT NOT NULL, "
+        "company TEXT NOT NULL, met TEXT NOT NULL, minutes INTEGER NOT NULL, PRIMARY KEY (client, lead))")
+
+
+def read_leads(store: Any) -> list[dict[str, Any]]:
+    """Every lead with a client. The CRM leaves converted leads out of its list, and
+    those are the best meetings, so each lead once seen is looked up by its id."""
+    rows: dict[str, dict[str, Any]] = {}
+    offset = 0
+    while True:
+        page = server._lead_rows(server._get("/api/leads/", {"limit": 50, "offset": offset}))
+        rows.update((r["id"], r) for r in page if server._lead_client(r))
+        if not page:
+            break
+        offset += 50
+    known = {r["lead"] for r in store._all("SELECT lead FROM service_lead")}
+    for id in rows.keys() - known:
+        store._run("INSERT OR IGNORE INTO service_lead VALUES (?)", id)
+    for id in known - rows.keys():
+        try:
+            lead = server._get(f"/api/leads/{id}/")["lead_obj"]
+        except RuntimeError as exc:
+            if "404" not in str(exc):
+                raise  # not knowing is no reason to leave a fee out
+            continue
+        if server._lead_client(lead):
+            rows[id] = lead
+    return list(rows.values())
+
+
+def of_client(leads: list[dict[str, Any]], client: str) -> list[dict[str, Any]]:
+    return [x for x in leads if server._norm(server._lead_client(x)) == server._norm(client)
+            and "[DEMO]" not in str(x.get("title") or "").upper() and not x.get("is_sample")]
+
+
+def company(lead: dict[str, Any]) -> str:
+    return " ".join(str(lead.get("company_name") or lead.get("title") or lead["id"]).split())
+
+
+@dataclass
+class Meeting:
+    lead: str
+    company: str
+    day: date
+    minutes: int | None
+    state: str  # upcoming unrecorded no_show rejected short open lapsed unproven qualified
+    until: date | None = None  # the client may object up to and including this day
+    note: str = ""
+
+
+def meetings(c: Contract, leads: list[dict[str, Any]], today: date) -> list[Meeting]:
+    found = []
+    for lead in leads:
+        f = lead.get("custom_fields") or {}
+        status = f.get("sql_status")
+        if status not in server._MEETING or not f.get("sql_meeting_date"):
+            continue
+        day = date.fromisoformat(str(f["sql_meeting_date"])[:10])
+        if not c.start <= day <= c.end:
+            continue
+        try:
+            minutes = int(float(f.get("sql_minutes")))
+        except (TypeError, ValueError):
+            minutes = None
+        m = Meeting(lead["id"], company(lead), day, minutes, status, note=str(f.get("sql_note") or ""))
+        long_enough = minutes is not None and minutes >= MIN_MINUTES
+        if status == "booked":
+            m.state = "upcoming" if day >= today else "unrecorded"
+        elif status == "held":
+            m.until = add_workdays(day, c.objection_days, c.days_off)
+            m.state = "short" if not long_enough else "open" if today <= m.until else "lapsed"
+        elif status == "qualified" and not long_enough:
+            m.state = "unproven"
+        found.append(m)
+    return sorted(found, key=lambda m: (m.day, m.company))
+
+
+def to_settle(found: list[Meeting]) -> list[str]:
+    """What only a person can settle, each in one line."""
+    say = {
+        "unrecorded": "đã qua ngày hẹn mà chưa ghi kết quả",
+        "short": f"họp dưới {MIN_MINUTES} phút, chọn Không đạt",
+        "lapsed": "khách không từ chối trong hạn, xem lại tiêu chí rồi chọn Đạt hoặc Không đạt",
+        "unproven": f"đã chọn Đạt nhưng số phút họp còn trống hoặc dưới {MIN_MINUTES}, chưa tính phí",
+    }
+    return [f"{m.company} ({m.day:%d/%m}): {say[m.state]}" for m in found if m.state in say]
+
+
+# --- What the client reads --------------------------------------------------------------
+
+
+def money(value: int, currency: str = "") -> str:
+    return (f"{value:,}" if currency == "USD" else f"{value:,}".replace(",", ".")) + (f" {currency}" if currency else "")
+
+
+WORDS = {
+    "vi": {
+        "report": "Báo cáo tuần", "fees": "Đối soát phí", "until": "đến", "results": "Kết quả", "this": "Tuần này", "total": "Từ đầu",
+        "new": "Công ty mới trong danh sách", "contacted": "Công ty đã liên hệ", "replied": "Công ty đã phản hồi",
+        "met": "Cuộc hẹn đã diễn ra", "qualified": "Trong đó đã chốt đạt chuẩn", "stopped": "Công ty không muốn nhận tin",
+        "who": "Công ty phản hồi trong tuần", "meetings": "Cuộc hẹn", "none": "Chưa có.",
+        "upcoming": "sắp diễn ra", "unrecorded": "đang xác nhận kết quả", "no_show": "khách không đến, không tính phí",
+        "rejected": "không đạt, không tính phí", "short": "không đủ thời lượng, không tính phí",
+        "open": "đã họp {minutes} phút, anh/chị phản hồi trước hết ngày {until}", "lapsed": "đã họp {minutes} phút, đang chốt",
+        "unproven": "đang xác nhận số phút", "done": "đạt chuẩn", "item": "Khoản", "amount": "Số tiền", "setup": "Phí triển khai (một lần)",
+        "monthly": "Phí duy trì kỳ này", "each": "Cuộc hẹn đạt chuẩn: {n} × {fee}", "capped": "Giảm do chạm trần phí cuộc hẹn", "sum": "Tổng, chưa gồm thuế",
+        "list": "Cuộc hẹn được tính phí trong kỳ", "free": "Cuộc hẹn không tính phí",
+        "rule": "Cuộc hẹn đạt chuẩn: đúng khách mục tiêu, đúng người có thẩm quyền, có nhu cầu phù hợp và họp từ 15 phút. Khách không đến thì không tính phí.",
+    },
+    "en": {
+        "report": "Weekly report", "fees": "Fee statement", "until": "to", "results": "Results", "this": "This week", "total": "Since the start",
+        "new": "New companies on the list", "contacted": "Companies contacted", "replied": "Companies that replied",
+        "met": "Meetings held", "qualified": "Of which confirmed as qualified", "stopped": "Companies that opted out",
+        "who": "Companies that replied this week", "meetings": "Meetings", "none": "None yet.",
+        "upcoming": "upcoming", "unrecorded": "result being confirmed", "no_show": "no-show, no fee",
+        "rejected": "not qualified, no fee", "short": "too short, no fee",
+        "open": "held, {minutes} minutes; please respond by the end of {until}", "lapsed": "held, {minutes} minutes; being finalized",
+        "unproven": "length being confirmed", "done": "qualified", "item": "Item", "amount": "Amount", "setup": "Setup fee (one-off)",
+        "monthly": "Retainer for this period", "each": "Qualified meetings: {n} × {fee}", "capped": "Reduction: meeting fee cap reached", "sum": "Total, excluding tax",
+        "list": "Meetings charged in this period", "free": "Meetings not charged",
+        "rule": "A qualified meeting: the right target company, a person with authority, a matching need, and at least 15 minutes. No-shows are free.",
+    },
+}
+
+
+def _date(day: date, language: str) -> str:
+    return f"{day:%d %b %Y}" if language == "en" else f"{day:%d/%m/%Y}"
+
+
+def _meeting_line(m: Meeting, c: Contract) -> str:
+    w = WORDS[c.report_in]
+    said = w["done" if m.state == "qualified" else m.state].format(minutes=m.minutes, until=m.until and _date(m.until, c.report_in))
+    return f"- {m.company}, {_date(m.day, c.report_in)}: {said}"
+
+
+def _local_day(value: Any) -> date | None:
+    return datetime.fromisoformat(str(value)).astimezone(server._TZ).date() if value else None
+
+
+def title(c: Contract, kind: str, first: date, last: date) -> str:
+    w = WORDS[c.report_in]
+    return f"{w[kind]} {c.client}, {_date(first, c.report_in)} {w['until']} {_date(last, c.report_in)}"
+
+
+def week_report(c: Contract, leads: list[dict[str, Any]], monday: date, today: date) -> str:
+    """Names of companies and counts, nothing else: this text goes to the client."""
+    w, sunday = WORDS[c.report_in], monday + timedelta(days=6)
+    since, last = max(monday, c.start), min(sunday, c.end)
+    rows = {k: [0, 0] for k in ("new", "contacted", "replied", "met", "qualified", "stopped")}
+    replied = []
+
+    def add(name: str, days: list[date]) -> bool:
+        """Count a lead once, for each of the two columns."""
+        here = any(since <= d <= last for d in days)
+        rows[name][0] += here
+        rows[name][1] += any(c.start <= d <= last for d in days)
+        return here
+
+    for lead in leads:
+        days: dict[str, list[date]] = {"inbound": [], "outbound": []}
+        for i in server._lead_interactions(lead["id"]):
+            days.setdefault(i["direction"], []).append(_local_day(i.get("occurred_at") or i["created_at"]))
+        add("new", [max(_local_day(lead["created_at"]), c.start)])
+        add("contacted", days["outbound"])
+        if add("replied", days["inbound"]):
+            replied.append(company(lead))
+        if lead.get("marketing_consent") == server._STOPPED and (when := _local_day(lead.get("marketing_consent_at"))):
+            add("stopped", [when])
+    found = meetings(c, leads, today)
+    for m in found:
+        if m.state in ("open", "lapsed", "short", "unproven", "qualified", "rejected"):
+            add("met", [m.day])
+        if m.state == "qualified":
+            add("qualified", [m.day])
+    now = [m for m in found if m.day >= since or m.state in ("open", "lapsed", "unrecorded", "unproven")]
+    return "\n".join([
+        f"# {title(c, 'report', since, last)}", "",
+        f"| {w['results']} | {w['this']} | {w['total']} |", "|---|---|---|",
+        *(f"| {w[k]} | {a} | {b} |" for k, (a, b) in rows.items()), "",
+        f"## {w['meetings']}", "", *([_meeting_line(m, c) for m in now] or [w["none"]]), "",
+        f"## {w['who']}", "", *([f"- {name}" for name in sorted(replied)] or [w["none"]]), "", w["rule"], "",
+    ])
+
+
+def fee_lines(store: Any, c: Contract, leads: list[dict[str, Any]], period: tuple[date, date], today: date, keep: bool) -> list[dict[str, Any]]:
+    """The meetings charged in this period: marked "Đạt", held up to its last day, and
+    not charged before. So one that is settled late lands in the next statement."""
+    name, client = period[0].isoformat(), server._norm(c.client)
+    rows = store._all("SELECT * FROM service_fee WHERE client=?", client)
+    taken = {r["lead"] for r in rows}
+    fresh = [
+        {"client": client, "lead": m.lead, "period": name, "company": m.company, "met": m.day.isoformat(), "minutes": m.minutes}
+        for m in meetings(c, leads, today) if m.state == "qualified" and m.day <= period[1] and m.lead not in taken
+    ]
+    if keep:
+        for r in fresh:
+            store._run("INSERT OR IGNORE INTO service_fee VALUES (?,?,?,?,?,?)", *r.values())
+    return sorted([r for r in rows if r["period"] == name] + fresh, key=lambda r: (r["met"], r["company"]))
+
+
+def fee_statement(c: Contract, leads: list[dict[str, Any]], lines: list[dict[str, Any]], period: tuple[date, date], today: date) -> str:
+    w, lang = WORDS[c.report_in], c.report_in
+    items = [(w["setup"], c.setup)] if period[0] == c.start and c.setup else []
+    items.append((w["monthly"], c.monthly))
+    fees = len(lines) * c.meeting
+    items.append((w["each"].format(n=len(lines), fee=money(c.meeting, c.currency)), fees))
+    if c.cap is not None and fees > c.cap:
+        items.append((w["capped"], c.cap - fees))
+    free = [m for m in meetings(c, leads, today) if period[0] <= m.day <= period[1] and m.state in ("no_show", "rejected", "short")]
+    return "\n".join([
+        f"# {title(c, 'fees', *period)}", "",
+        f"| {w['item']} | {w['amount']} |", "|---|---:|",
+        *(f"| {name} | {money(value, c.currency)} |" for name, value in items),
+        f"| **{w['sum']}** | **{money(sum(v for _, v in items), c.currency)}** |", "",
+        f"## {w['list']}", "",
+        *([f"- {r['company']}, {_date(date.fromisoformat(r['met']), lang)}, {r['minutes']} {'min' if lang == 'en' else 'phút'}" for r in lines] or [w["none"]]), "",
+        *([f"## {w['free']}", "", *(_meeting_line(m, c) for m in free), ""] if free else []),
+        w["rule"], "",
+    ])
+
+
+def taken_back(store: Any, c: Contract, leads: list[dict[str, Any]]) -> list[str]:
+    """Charged already, but no longer marked "Đạt"."""
+    now = {x["id"]: (x.get("custom_fields") or {}).get("sql_status") for x in leads}
+    return [f"{r['company']} đã tính phí ở kỳ bắt đầu {r['period']} nhưng nay không còn là Đạt: cần điều chỉnh"
+            for r in store._all("SELECT * FROM service_fee WHERE client=?", server._norm(c.client)) if now.get(r["lead"]) != "qualified"]
+
+
+# --- Events -------------------------------------------------------------------------------
+
+
+def orders(leads: Iterator[dict[str, Any]]) -> Iterator[tuple[str, str, None, dict[str, Any]]]:
+    """Somebody sent the form on our site. Only the CRM's own intake dates an enquiry, so
+    each time a person writes again is a new fact."""
+    for lead in leads:
+        if lead.get("last_enquiry_at") and "[DEMO]" not in str(lead.get("title") or "").upper() and not lead.get("is_sample"):
+            yield f"service:order:{lead['id']}:{lead['last_enquiry_at']}", "service", None, {"step": "order", "lead_id": lead["id"]}
+
+
+def take_order(data: dict[str, Any], tell: Callable[[str, str, str], None], today: date) -> str:
+    """The site says that we call back, so a person gets the number at once. The bots
+    research the company meanwhile."""
+    lead = server._get(f"/api/leads/{data['lead_id']}/")["lead_obj"]
+    said = [i for i in server._lead_interactions(lead["id"]) if i["direction"] == "inbound"]
+    words = (said and max(said, key=lambda i: i["created_at"]).get("body")) or lead.get("description") or "-"
+    name = " ".join(f"{lead.get('first_name') or ''} {lead.get('last_name') or ''}".split())
+    text = (f"Gọi lại trong ngày làm việc.\n\nCông ty: {company(lead)}\nNgười liên hệ: {name or '-'}\nĐiện thoại: {lead.get('phone') or '-'}\n"
+            f"Email: {lead.get('email') or '-'}\nWebsite: {lead.get('website') or '-'}\n\nKhách viết:\n{words[:1500]}")
+    title = f"[HUMAN] Gọi lại khách đăng ký — {company(lead)[:120]} ({today:%d/%m})"
+    if not server._find_created_task(title):
+        server.crm_create_task(title, text, priority="High", due_date=today.isoformat(), lead=lead["id"])
+    tell(f"order:{lead['id']}:{lead.get('last_enquiry_at')}", f"Khách đăng ký từ website: {company(lead)}", text)
+    return "a person was told"
+
+
+def _key(c: Contract) -> str:
+    return hashlib.sha256(server._norm(c.client).encode()).hexdigest()[:12]
+
+
+def events(store: Any, now: datetime) -> Iterator[tuple[str, str, str | None, dict[str, Any]]]:
+    """(key, action, bot, data) for the bridge. A key names the week or the period, so a
+    day on which the machine was off only makes it later."""
+    today, monday = now.date(), now.date() - timedelta(days=now.weekday())
+    known = contracts()
+    if known:
+        read_leads(store)  # remember them before they are converted
+    for c in known:
+        problems, notes = check(c)
+        seen = hashlib.sha256(json.dumps([c.text, problems], ensure_ascii=False).encode()).hexdigest()[:12]
+        data = {"client": c.client, "step": "ready", "problems": problems, "notes": notes}
+        yield f"service:{_key(c)}:ready:{seen}", "service", None, data
+        if c.problems:
+            continue
+        last = monday - timedelta(days=7)
+        if last + timedelta(days=6) >= c.start and last <= c.end:
+            yield f"service:{_key(c)}:week:{last}", "service", None, {"client": c.client, "step": "week", "monday": last.isoformat()}
+        for first, end in c.periods():
+            # Not before the client's time to object to the last day's meeting is over.
+            due = add_workdays(end, c.objection_days, c.days_off)
+            if due < today <= due + timedelta(days=31):
+                yield f"service:{_key(c)}:fees:{first}", "service", None, {"client": c.client, "step": "fees", "period": first.isoformat()}
+        if c.end - REMIND_BEFORE <= today <= c.end:
+            yield f"service:{_key(c)}:end:{c.end}", "service", None, {"client": c.client, "step": "end"}
+        if c.runs_on(today) and not problems and c.new_leads and now.weekday() < 5 and AT_HOME.fullmatch(c.markets.strip()):
+            audience = c.audiences[(monday - c.start).days // 7 % len(c.audiences)]
+            yield f"campaign:{_key(c)}:{monday}", "campaign", "Prospector", {"client": c.client, "count": c.new_leads, "audience": audience}
+
+
+def _person(name: str, text: str, due: date) -> None:
+    """One [HUMAN] task, also when this step is tried again."""
+    if not server._find_created_task(name):
+        server.crm_create_task(name, text, due_date=due.isoformat())
+
+
+def _bullets(lines: list[str]) -> str:
+    return "\n".join(f"- {x}" for x in lines)
+
+
+def handle(store: Any, data: dict[str, Any], tell: Callable[[str, str, str], None], today: date | None = None) -> str:
+    """Do one event. tell(key, subject, text) mails the people who run this."""
+    today = today or datetime.now(server._TZ).date()
+    if data["step"] == "order":
+        return take_order(data, tell, today)
+    c = next((x for x in contracts() if server._norm(x.client) == server._norm(data["client"])), None)
+    if not c:
+        return "the contract is gone"
+    step = data["step"]
+    if step == "ready":
+        problems, notes = check(c)
+        head = (f"{c.client} CHƯA chạy được, còn thiếu:\n{_bullets(problems)}" if problems else
+                f"{c.client} đủ điều kiện chạy gói {c.plan}, từ {c.start:%d/%m/%Y} đến hết {c.end:%d/%m/%Y}.")
+        text = head + (f"\n\nCần biết:\n{_bullets(notes)}" if notes else "")
+        if problems:
+            _person(f"[HUMAN] Bổ sung để chạy — {c.client} ({today:%d/%m})", text, today)
+        tell(f"service:{_key(c)}:ready:{hashlib.sha256(text.encode()).hexdigest()[:12]}", f"Hợp đồng {c.client}: {'còn thiếu' if problems else 'đủ điều kiện'}", text)
+        return f"{len(problems)} problems, {len(notes)} notes"
+    if c.problems:
+        raise RuntimeError(f"contract of {c.client}: {'; '.join(c.problems)}")
+    if step == "end":
+        text = (f"Gói {c.plan} của {c.client} hết hạn {c.end:%d/%m/%Y}. Hỏi khách gia hạn, đổi gói hay dừng. "
+                "Gia hạn hoặc đổi gói: ký phụ lục rồi sửa bài hợp đồng. Dừng: để nguyên, hệ thống tự ngừng tìm khách mới sau ngày đó.")
+        _person(f"[HUMAN] Sắp hết hạn {c.end:%d/%m/%Y} — {c.client}", text, today)
+        tell(f"service:{_key(c)}:end:{c.end}", f"{c.client} sắp hết hạn", text)
+        return f"ends {c.end}"
+    leads = of_client(read_leads(store), c.client)
+    asks = to_settle(meetings(c, leads, today)) + taken_back(store, c, leads)
+    if step == "week":
+        monday = date.fromisoformat(data["monday"])
+        name, text = title(c, "report", max(monday, c.start), min(monday + timedelta(days=6), c.end)), week_report(c, leads, monday, today)
+        verb = "Gửi báo cáo tuần"
+    else:
+        period = next(p for p in c.periods() if p[0].isoformat() == data["period"])
+        lines = fee_lines(store, c, leads, period, today, keep=True)
+        name, text = title(c, "fees", *period), fee_statement(c, leads, lines, period, today)
+        verb = "Kiểm tra và gửi đối soát phí"
+        asks.append("hoa hồng (nếu hợp đồng có) không nằm trong bảng này, cần tự tính")
+    made = server.crm_create_document(name, text, shared_to="Duc Tran")
+    inside = (f"Người nhận: {c.report_to}\nTài liệu trong CRM (Documents): {name}\n"
+              + (f"\nXem trước khi gửi, KHÔNG gửi phần này cho khách:\n{_bullets(asks)}\n" if asks else ""))
+    _person(f"[HUMAN] {verb} — {name}", inside, today)
+    # A notice is cut at 3000 characters, and half a report must not be passed on.
+    shown = f"{inside}\n--- NỘI DUNG GỬI KHÁCH ---\n{text}"
+    tell(f"service:{_key(c)}:{step}:{data.get('monday') or data.get('period')}", f"{verb}: {c.client}", shown if len(shown) < 3000 else inside[:2900])
+    return f"document {made.get('id')}{' (was there)' if made.get('duplicate') else ''}, {len(asks)} things to settle"
+
+
+# --- By hand ---------------------------------------------------------------------------------
+
+
+def main(args: list[str]) -> int:
+    import event_bridge
+
+    store, today = event_bridge.Store(event_bridge.DB), datetime.now(server._TZ).date()
+    prepare(store)
+    if not args:
+        for c in contracts():
+            problems, _ = check(c)
+            when = f"{c.start:%d/%m/%Y}–{c.end:%d/%m/%Y}" if not c.problems else "-"
+            print(f"{c.client}: {c.plan or '?'}, {when}, {'còn thiếu ' + str(len(problems)) + ' mục' if problems else 'đủ điều kiện'}")
+        return 0
+    if args[0] not in ("check", "report", "fees") or len(args) < 2:
+        print(__doc__)
+        return 2
+    c = find(args[1])
+    if args[0] == "check" or c.problems:
+        problems, notes = check(c)
+        print(f"Còn thiếu:\n{_bullets(problems)}" if problems else "Đủ điều kiện.")
+        print(f"Cần biết:\n{_bullets(notes)}" if notes else "")
+        return 1 if problems else 0
+    leads = of_client(read_leads(store), c.client)
+    if args[0] == "report":
+        day = date.fromisoformat(args[2]) if len(args) > 2 else today
+        print(week_report(c, leads, day - timedelta(days=day.weekday()), today))
+    else:
+        period = next((p for p in c.periods() if p[0] <= today <= p[1]), c.periods()[0 if today < c.start else -1])
+        print(fee_statement(c, leads, fee_lines(store, c, leads, period, today, keep=False), period, today))
+    for line in to_settle(meetings(c, leads, today)) + taken_back(store, c, leads):
+        print(f"[NỘI BỘ] {line}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

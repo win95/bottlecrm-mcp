@@ -584,6 +584,7 @@ def _guard_lead(body: dict[str, Any]) -> None:
 # (demo-sim/create_client_field.py). A lead without it belongs to our own company.
 _CLIENT_FIELD = "khach_thue"
 _CLIENT_ARTICLE = "[KHÁCH THUÊ]"
+_CONTRACT_ARTICLE = "[HỢP ĐỒNG]"  # what a client pays us; read by service_ops.py only
 _HOUSE = os.environ.get("BOTTLECRM_HOUSE_CLIENT", "Sell AI")
 
 
@@ -1840,6 +1841,8 @@ def crm_create_kb(
         raise ValueError("title is required")
     if title.strip().upper().startswith(_CLIENT_ARTICLE):
         raise ValueError("Refused: a person writes the client profiles. Put a draft in a [HUMAN] task instead.")
+    if title.strip().upper().startswith(_CONTRACT_ARTICLE):
+        raise ValueError("Refused: a person writes the contracts. Put a draft in a [HUMAN] task instead.")
     if dedupe:
         for row in _kb_rows(_get("/api/cases/solutions/", {"search": title.strip(), "limit": 50})):
             if _norm(row.get("title")) == _norm(title):
