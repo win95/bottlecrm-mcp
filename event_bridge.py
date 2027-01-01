@@ -172,7 +172,7 @@ ORDER = (
 )
 CAMPAIGN = (  # client and audience come from a contract that an ADMIN approved
     "[LỊCH] Tìm khách mới trong tuần cho khách thuê {client}, theo skill crm-ai-prospect.\n"
-    "- Nhóm cần tìm: {audience}. Nhập tối đa {count} lead, client=\"{client}\".\n"
+    "- Nhóm cần tìm: {audience}. Nước: {country}. Nhập tối đa {count} lead, client=\"{client}\".\n"
     "- Thà ít mà đúng nhóm: không đủ công ty phù hợp thì nhập ít hơn và nói rõ trong task [PROSPECT]."
 )
 # Who does what is asked, first match wins; a bot named in the mail comes before all.

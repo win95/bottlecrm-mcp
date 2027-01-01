@@ -9,12 +9,14 @@ write to the client's customers.
 The event bridge calls `events` now and then and `handle` for each event. Everything
 here is plain arithmetic on CRM records, without a bot turn; only the weekly search for
 new leads starts one. Nothing is sent to a client: reports and fee statements become a
-Document and a [HUMAN] task, and a person sends them. A meeting is charged only when a
+Document and a [HUMAN] task, and a person sends them. Calls are made by people too, from
+a list of who may be called, with what to say. A meeting is charged only when a
 person marked it "Đạt" in the CRM.
 
     docker exec crm-stack-event-bridge python service_ops.py             every contract
     docker exec crm-stack-event-bridge python service_ops.py check NAME  what is missing before the start
     docker exec crm-stack-event-bridge python service_ops.py report NAME [YYYY-MM-DD]  the week of that day
+    docker exec crm-stack-event-bridge python service_ops.py calls NAME  who would be on the next call list
     docker exec crm-stack-event-bridge python service_ops.py fees NAME   the fees of the running period so far
 These only print.
 """
@@ -40,7 +42,21 @@ OBJECTION_DAYS = 2  # "48 giờ làm việc", read as two working days; a contra
 MAX_NEW_LEADS = 20  # a week, the most crm-ai-prospect takes in one round
 REMIND_BEFORE = timedelta(days=14)
 BOT_LANGUAGES = {"tiếng việt", "vietnamese", "vi", "tiếng anh", "english", "en"}
-AT_HOME = re.compile(r"việt nam|viet ?nam|toàn quốc", re.I)
+# The countries the bots can search by themselves: places-api has their companies, and the
+# rules for writing to them are in the Knowledge base. Japan is left to a person: most
+# companies there may not be written to, and the bots do not write Japanese.
+SEARCHED = {"Việt Nam": re.compile(r"việt nam|viet ?nam|toàn quốc", re.I), "Malaysia": re.compile(r"malaysia", re.I)}
+
+
+COUNTRY = {"Việt Nam": "VN", "Malaysia": "MY"}
+# Who goes on the daily call list. In Vietnam a sales call without consent is a spam call
+# (Decree 91/2020, article 3), so companies that never answered are only called abroad,
+# and only when the contract says so.
+NO_CALLS, WARM_CALLS, ALL_CALLS = "không", "khách đã phản hồi", "cả khách chưa phản hồi"
+CALLS_A_DAY = 10
+# Meetings per company written to, by mail alone: average to very good, from published
+# benchmarks (GOI_DICH_VU.md). Replace with our own figures once there are some.
+MEETING_RATE = (0.003, 0.02)
 
 
 @dataclass(frozen=True)
@@ -85,6 +101,7 @@ class Contract:
     new_leads: int = 0
     report_to: str = ""
     report_in: str = "vi"
+    calls: str = WARM_CALLS
     days_off: frozenset[date] = frozenset()
     objection_days: int = OBJECTION_DAYS
     problems: list[str] = field(default_factory=list)  # with any of these nothing runs
@@ -104,6 +121,11 @@ class Contract:
 
     def runs_on(self, day: date) -> bool:
         return not self.problems and self.start <= day <= self.end
+
+
+def searched(markets: str) -> str:
+    """The country the weekly search runs in, or "" when a person brings the companies."""
+    return next((name for name, form in SEARCHED.items() if form.fullmatch(markets.strip())), "")
 
 
 def add_months(day: date, months: int) -> date:
@@ -176,6 +198,11 @@ def read_contract(client: str, article_id: str, text: str) -> Contract:
             return int(value)
         return parse
 
+    def calls(value: str) -> str:
+        if value.lower() not in (NO_CALLS, WARM_CALLS, ALL_CALLS):
+            raise ValueError(f"chỉ nhận \"{NO_CALLS}\", \"{WARM_CALLS}\" hoặc \"{ALL_CALLS}\"")
+        return value.lower()
+
     def language(value: str) -> str:
         if value.lower() not in ("vi", "en"):
             raise ValueError("chỉ nhận vi hoặc en")
@@ -195,8 +222,11 @@ def read_contract(client: str, article_id: str, text: str) -> Contract:
     take("new_leads", "Lead mới mỗi tuần", count(MAX_NEW_LEADS))
     take("report_to", "Người nhận báo cáo", str)
     take("report_in", "Ngôn ngữ báo cáo", language, required=False)
+    take("calls", "Danh sách gọi", calls, required=False)
     take("days_off", "Ngày nghỉ", lambda v: frozenset(map(_day, _several(v))), required=False)
     take("objection_days", "Số ngày làm việc để từ chối", count(10), required=False)
+    if c.calls == ALL_CALLS and searched(c.markets) in ("", "Việt Nam"):
+        c.problems.append(f"Danh sách gọi \"{ALL_CALLS}\" chỉ dùng cho thị trường ngoài Việt Nam: ở Việt Nam, gọi quảng cáo khi chưa được đồng ý là cuộc gọi rác")
     if c.plan and c.term:
         known = PLANS[c.plan]
         if c.term not in known.terms:
@@ -251,8 +281,12 @@ def check(c: Contract) -> tuple[list[str], list[str]]:
                 notes.append(f"không thấy mục \"{part}\" trong hồ sơ khách thuê")
     if other := [x for x in c.languages if x.lower() not in BOT_LANGUAGES]:
         notes.append(f"hệ thống chỉ tự viết và trả lời bằng tiếng Việt và tiếng Anh: {', '.join(other)} cần người viết hoặc soát từng thư")
-    if c.markets and not AT_HOME.fullmatch(c.markets.strip()):
-        notes.append(f"nguồn tìm khách tự động chỉ có công ty ở Việt Nam: thị trường \"{c.markets}\" cần danh sách công ty do người đưa vào")
+    if c.markets and not searched(c.markets):
+        notes.append(f"hệ thống chỉ tự tìm khách ở một nước trong số {', '.join(SEARCHED)}: thị trường \"{c.markets}\" cần danh sách công ty do người đưa vào")
+    if searched(c.markets) == "Malaysia":
+        notes.append("Malaysia: mọi thư đầu cho khách lạnh chờ người duyệt, tối đa 2 thư khi khách không trả lời; luật chống thư rác ở đó chưa rõ ngày hiệu lực, nên hỏi luật sư trước khi gửi nhiều")
+        if any(x.lower() not in ("tiếng anh", "english", "en") for x in c.languages):
+            notes.append("thư sang Malaysia viết bằng tiếng Anh, hợp đồng ghi ngôn ngữ khác")
     if c.plan in PLANS:
         known = PLANS[c.plan]
         for what, value, (low, high) in (
@@ -267,10 +301,12 @@ def check(c: Contract) -> tuple[list[str], list[str]]:
     if c.new_leads and not c.problems:
         leads = c.new_leads * round(((c.end - c.start).days + 1) / 7)
         text = f"{c.new_leads} lead mỗi tuần là khoảng {leads} lead trong cả thời hạn"
-        if c.plan == "Pilot":
-            text += f"; để có 6–10 cuộc hẹn thì {600 / leads:.0f}–{1000 / leads:.0f}% số lead phải thành cuộc hẹn"
+        low, high = (leads * rate for rate in MEETING_RATE)
+        text += f"; theo mặt bằng thị trường, chỉ gửi thư thì được khoảng {low:.1f}–{high:.1f} cuộc hẹn, đừng hứa với khách nhiều hơn"
         notes.append(text)
-    elif not c.problems:
+    if c.calls == ALL_CALLS:
+        notes.append(f"có gọi khách chưa phản hồi ở {c.markets}: chưa tra luật về cuộc gọi quảng cáo ở đó, nên hỏi luật sư trước")
+    if not c.new_leads and not c.problems:
         notes.append("\"Lead mới mỗi tuần\" là 0: hệ thống không tự tìm khách mới, người phải nhập lead")
     return problems, notes
 
@@ -284,6 +320,7 @@ def prepare(store: Any) -> None:
     store._run(
         "CREATE TABLE IF NOT EXISTS service_fee (client TEXT NOT NULL, lead TEXT NOT NULL, period TEXT NOT NULL, "
         "company TEXT NOT NULL, met TEXT NOT NULL, minutes INTEGER NOT NULL, PRIMARY KEY (client, lead))")
+    store._run("CREATE TABLE IF NOT EXISTS service_call (lead TEXT NOT NULL, why TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY (lead, why))")
 
 
 def read_leads(store: Any) -> list[dict[str, Any]]:
@@ -388,6 +425,9 @@ WORDS = {
         "open": "đã họp {minutes} phút, anh/chị phản hồi trước hết ngày {until}", "lapsed": "đã họp {minutes} phút, đang chốt",
         "unproven": "đang xác nhận số phút", "done": "đạt chuẩn", "item": "Khoản", "amount": "Số tiền", "setup": "Phí triển khai (một lần)",
         "monthly": "Phí duy trì kỳ này", "each": "Cuộc hẹn đạt chuẩn: {n} × {fee}", "capped": "Giảm do chạm trần phí cuộc hẹn", "sum": "Tổng, chưa gồm thuế",
+        "companies": "Tình trạng từng công ty", "company": "Công ty", "state": "Tình trạng", "s_qualified": "Cuộc hẹn đạt chuẩn", "s_met": "Đã họp, đang chốt",
+        "s_booked": "Đã đặt hẹn", "s_closed": "Đã họp hoặc đã hẹn, không đạt", "s_stopped": "Không muốn nhận tin", "s_replied": "Đã phản hồi",
+        "s_contacted": "Đã liên hệ, chưa phản hồi", "s_new": "Đang nghiên cứu hoặc chờ liên hệ",
         "list": "Cuộc hẹn được tính phí trong kỳ", "free": "Cuộc hẹn không tính phí",
         "rule": "Cuộc hẹn đạt chuẩn: đúng khách mục tiêu, đúng người có thẩm quyền, có nhu cầu phù hợp và họp từ 15 phút. Khách không đến thì không tính phí.",
     },
@@ -401,6 +441,9 @@ WORDS = {
         "open": "held, {minutes} minutes; please respond by the end of {until}", "lapsed": "held, {minutes} minutes; being finalized",
         "unproven": "length being confirmed", "done": "qualified", "item": "Item", "amount": "Amount", "setup": "Setup fee (one-off)",
         "monthly": "Retainer for this period", "each": "Qualified meetings: {n} × {fee}", "capped": "Reduction: meeting fee cap reached", "sum": "Total, excluding tax",
+        "companies": "Status of each company", "company": "Company", "state": "Status", "s_qualified": "Qualified meeting", "s_met": "Met, being finalized",
+        "s_booked": "Meeting booked", "s_closed": "Met or booked, not qualified", "s_stopped": "Opted out", "s_replied": "Replied",
+        "s_contacted": "Contacted, no reply yet", "s_new": "Being researched or waiting for first contact",
         "list": "Meetings charged in this period", "free": "Meetings not charged",
         "rule": "A qualified meeting: the right target company, a person with authority, a matching need, and at least 15 minutes. No-shows are free.",
     },
@@ -426,12 +469,17 @@ def title(c: Contract, kind: str, first: date, last: date) -> str:
     return f"{w[kind]} {c.client}, {_date(first, c.report_in)} {w['until']} {_date(last, c.report_in)}"
 
 
+_STATES = {"qualified": "qualified", "open": "met", "lapsed": "met", "unproven": "met", "upcoming": "booked", "unrecorded": "booked",
+           "no_show": "closed", "rejected": "closed", "short": "closed"}
+_ORDER = ("qualified", "met", "booked", "replied", "contacted", "new", "closed", "stopped")
+
+
 def week_report(c: Contract, leads: list[dict[str, Any]], monday: date, today: date) -> str:
     """Names of companies and counts, nothing else: this text goes to the client."""
     w, sunday = WORDS[c.report_in], monday + timedelta(days=6)
     since, last = max(monday, c.start), min(sunday, c.end)
     rows = {k: [0, 0] for k in ("new", "contacted", "replied", "met", "qualified", "stopped")}
-    replied = []
+    replied, states = [], {}
 
     def add(name: str, days: list[date]) -> bool:
         """Count a lead once, for each of the two columns."""
@@ -450,8 +498,13 @@ def week_report(c: Contract, leads: list[dict[str, Any]], monday: date, today: d
             replied.append(company(lead))
         if lead.get("marketing_consent") == server._STOPPED and (when := _local_day(lead.get("marketing_consent_at"))):
             add("stopped", [when])
+        states[lead["id"]] = ("stopped" if lead.get("marketing_consent") == server._STOPPED else
+                              "replied" if any(d <= last for d in days["inbound"]) else
+                              "contacted" if any(d <= last for d in days["outbound"]) else "new")
     found = meetings(c, leads, today)
     for m in found:
+        if states[m.lead] != "stopped":
+            states[m.lead] = _STATES[m.state]
         if m.state in ("open", "lapsed", "short", "unproven", "qualified", "rejected"):
             add("met", [m.day])
         if m.state == "qualified":
@@ -462,7 +515,11 @@ def week_report(c: Contract, leads: list[dict[str, Any]], monday: date, today: d
         f"| {w['results']} | {w['this']} | {w['total']} |", "|---|---|---|",
         *(f"| {w[k]} | {a} | {b} |" for k, (a, b) in rows.items()), "",
         f"## {w['meetings']}", "", *([_meeting_line(m, c) for m in now] or [w["none"]]), "",
-        f"## {w['who']}", "", *([f"- {name}" for name in sorted(replied)] or [w["none"]]), "", w["rule"], "",
+        f"## {w['who']}", "", *([f"- {name}" for name in sorted(replied)] or [w["none"]]), "",
+        f"## {w['companies']}", "", f"| {w['company']} | {w['state']} |", "|---|---|",
+        *(f"| {name} | {w['s_' + state]} |" for _, name, state in sorted(
+            (_ORDER.index(states[x["id"]]), company(x), states[x["id"]]) for x in leads if _local_day(x["created_at"]) <= last)), "",
+        w["rule"], "",
     ])
 
 
@@ -508,6 +565,101 @@ def taken_back(store: Any, c: Contract, leads: list[dict[str, Any]]) -> list[str
     now = {x["id"]: (x.get("custom_fields") or {}).get("sql_status") for x in leads}
     return [f"{r['company']} đã tính phí ở kỳ bắt đầu {r['period']} nhưng nay không còn là Đạt: cần điều chỉnh"
             for r in store._all("SELECT * FROM service_fee WHERE client=?", server._norm(c.client)) if now.get(r["lead"]) != "qualified"]
+
+
+# --- Calls ----------------------------------------------------------------------------------
+
+
+SCRIPT = {
+    "vi": ("Chào anh/chị, em là [tên], gọi từ {client}, địa chỉ {address}. Em xin gặp người phụ trách mảng này ạ.",
+           "Anh/chị có hai phút không ạ?", "Mời theo mục LỜI MỜI của hồ sơ, đúng nhóm của khách này, rồi hỏi giờ tiện.",
+           "Nếu anh/chị không muốn nhận cuộc gọi nữa, em ghi lại và không gọi thêm."),
+    "en": ("Hello, this is [your name] calling from {client}, based in {address}. May I speak with the person in charge?",
+           "Do you have two minutes?", "Would you be open to a short online call to see whether this fits? What time suits you?",
+           "If you would rather not be called again, I will note it and we will not call."),
+}
+
+
+def _part(profile: str, heading: str) -> str:
+    """The first line under a heading in capitals, such as "BÁN GÌ". Not for "LỜI MỜI":
+    its first line may be meant for another group of customers."""
+    m = re.search(rf"^{re.escape(heading)}[ \t]*\n+(.+)$", profile, re.M)
+    return m[1].strip() if m else ""
+
+
+def _questions(research: str) -> list[str]:
+    """The numbered discovery questions of a [RESEARCH] task."""
+    lines, found = research.splitlines(), []
+    start = next((n for n, x in enumerate(lines) if re.search(r"discovery|câu hỏi", x, re.I)), len(lines))
+    for line in lines[start + 1:]:
+        if not (m := re.match(r"\s*\d+[.)]\s+(.+)", line)):
+            if line.strip():
+                break
+            continue
+        found.append(m[1].strip())
+    return found[:3]
+
+
+def to_call(store: Any, c: Contract, leads: list[dict[str, Any]]) -> list[tuple[dict[str, Any], str, str]]:
+    """(lead, "warm" or "cold", research), each company once per reason. Warm: wrote to us
+    or agreed to be contacted. Who opted out or has a meeting already is never here."""
+    if c.calls == NO_CALLS:
+        return []
+    done = {(r["lead"], r["why"]) for r in store._all("SELECT * FROM service_call")}
+    found = []
+    for lead in leads:
+        if not lead.get("phone") or lead.get("marketing_consent") == server._STOPPED or (lead.get("custom_fields") or {}).get("sql_status"):
+            continue
+        if lead.get("is_active") is False or str(lead.get("status") or "").lower() in ("converted", "recycled", "closed", "dead"):
+            continue
+        talks = server._lead_interactions(lead["id"])
+        if any(mail_channel.opted_out(i.get("body") or "") for i in talks if i["direction"] == "inbound"):
+            continue
+        warm = bool(lead.get("last_enquiry_at") or lead.get("marketing_consent") == "given" or any(i["direction"] == "inbound" for i in talks))
+        abroad = lead.get("country") == COUNTRY.get(searched(c.markets)) != "VN"
+        why = "warm" if warm else "cold"
+        if (lead["id"], why) in done or not (warm or c.calls == ALL_CALLS and abroad):
+            continue
+        rows = server._get("/api/tasks/", {"lead": lead["id"], "search": "[RESEARCH]", "limit": 5, "slim": True})["tasks"]
+        task = next((t for t in rows if t["title"].strip().upper().startswith("[RESEARCH]")), None)
+        if not task and not warm:
+            continue  # nobody should call without knowing whom
+        text = ""
+        if task:
+            full = server._get(f"/api/tasks/{task['id']}/")
+            text = (full.get("task_obj") or full).get("description") or ""
+        found.append((lead, why, text))
+    return sorted(found, key=lambda x: x[1] == "cold")[:CALLS_A_DAY]  # who answered comes first
+
+
+def call_sheet(c: Contract, found: list[tuple[dict[str, Any], str, str]]) -> str:
+    """What the caller needs. Every word about the product comes from the client's profile."""
+    profile = server._client_profile(c.client)["profile"]
+    abroad = searched(c.markets) not in ("", "Việt Nam")
+    hello, ask, invite, out = SCRIPT["en" if abroad else "vi"]
+    about = (server._client_line(profile, "English") or _part(profile, "TIẾNG ANH")) if abroad else _part(profile, "BÁN GÌ")
+    who = {"client": server._client_line(profile, "Tên gửi thư") or c.client, "address": server._client_line(profile, "Địa chỉ bưu chính")}
+    if abroad:
+        who["address"] = who["address"].split(",")[-1].strip()  # the city
+    rules = (["Gọi trong giờ làm việc ở nước đó, mỗi số một cuộc trong ngày.", "Chưa tra luật về cuộc gọi quảng cáo ở nước này."] if abroad else
+             ["Chỉ gọi từ 08 đến 17 giờ, mỗi số tối đa một cuộc trong 24 giờ.", "Tra số trong danh sách DoNotCall trước khi gọi để quảng cáo."])
+    lines = [
+        "Người gọi, hệ thống không tự gọi.", "", "TRƯỚC KHI GỌI", *(f"- {x}" for x in rules),
+        "- Không nêu giá, không hứa kết quả. Câu hỏi về hợp đồng, kỹ thuật, tỷ lệ: ghi lại, hẹn trả lời sau.", "",
+        "KỊCH BẢN", f"1. {hello.format(**who)}", f"2. {ask}",
+        f"3. {about or '[giới thiệu một câu theo hồ sơ khách thuê]'}", "4. Hỏi một câu ở phần của công ty đó bên dưới.",
+        f"5. {invite}", f"6. {out}", "",
+        "SAU KHI GỌI, ghi trên lead",
+        "- Ghi một tương tác (Phone call): gặp ai, họ nói gì.",
+        "- Nhận họp: Kết quả lịch hẹn = Đã đặt hẹn, điền Ngày họp.", "- Không muốn nhận tin: Marketing consent = Withdrawn.", "",
+    ]
+    for lead, why, research in found:
+        lines += [
+            f"## {company(lead)}", f"Điện thoại: {lead['phone']}", f"Website: {lead.get('website') or '-'}",
+            "Lý do gọi: " + ("đã phản hồi hoặc đã đồng ý liên hệ. Đọc thư gần nhất trên lead rồi chốt giờ họp." if why == "warm" else "chưa phản hồi, khách lạnh."),
+            *(f"- {q}" for q in _questions(research)), "",
+        ]
+    return "\n".join(lines)
 
 
 # --- Events -------------------------------------------------------------------------------
@@ -565,9 +717,11 @@ def events(store: Any, now: datetime) -> Iterator[tuple[str, str, str | None, di
                 yield f"service:{_key(c)}:fees:{first}", "service", None, {"client": c.client, "step": "fees", "period": first.isoformat()}
         if c.end - REMIND_BEFORE <= today <= c.end:
             yield f"service:{_key(c)}:end:{c.end}", "service", None, {"client": c.client, "step": "end"}
-        if c.runs_on(today) and not problems and c.new_leads and now.weekday() < 5 and AT_HOME.fullmatch(c.markets.strip()):
+        if c.runs_on(today) and not problems and c.calls != NO_CALLS and now.weekday() < 5 and today not in c.days_off:
+            yield f"service:{_key(c)}:calls:{today}", "service", None, {"client": c.client, "step": "calls"}
+        if c.runs_on(today) and not problems and c.new_leads and now.weekday() < 5 and searched(c.markets):
             audience = c.audiences[(monday - c.start).days // 7 % len(c.audiences)]
-            yield f"campaign:{_key(c)}:{monday}", "campaign", "Prospector", {"client": c.client, "count": c.new_leads, "audience": audience}
+            yield f"campaign:{_key(c)}:{monday}", "campaign", "Prospector", {"client": c.client, "count": c.new_leads, "audience": audience, "country": searched(c.markets)}
 
 
 def _person(name: str, text: str, due: date) -> None:
@@ -607,6 +761,16 @@ def handle(store: Any, data: dict[str, Any], tell: Callable[[str, str, str], Non
         tell(f"service:{_key(c)}:end:{c.end}", f"{c.client} sắp hết hạn", text)
         return f"ends {c.end}"
     leads = of_client(read_leads(store), c.client)
+    if step == "calls":
+        name = f"[HUMAN] Gọi khách — {c.client} ({today:%d/%m/%Y})"
+        if not (found := to_call(store, c, leads)):
+            return "nobody to call"
+        _person(name, call_sheet(c, found), today)
+        for lead, why, _ in found:
+            store._run("INSERT OR IGNORE INTO service_call VALUES (?,?,?)", lead["id"], why, today.isoformat())
+        tell(f"service:{_key(c)}:calls:{today}", f"{len(found)} khách cần gọi hôm nay: {c.client}",
+             f"Kịch bản và số điện thoại ở task \"{name}\" trong CRM.\n\n" + _bullets([company(x) for x, *_ in found]))
+        return f"{len(found)} to call"
     asks = to_settle(meetings(c, leads, today)) + taken_back(store, c, leads)
     if step == "week":
         monday = date.fromisoformat(data["monday"])
@@ -642,7 +806,7 @@ def main(args: list[str]) -> int:
             when = f"{c.start:%d/%m/%Y}–{c.end:%d/%m/%Y}" if not c.problems else "-"
             print(f"{c.client}: {c.plan or '?'}, {when}, {'còn thiếu ' + str(len(problems)) + ' mục' if problems else 'đủ điều kiện'}")
         return 0
-    if args[0] not in ("check", "report", "fees") or len(args) < 2:
+    if args[0] not in ("check", "report", "calls", "fees") or len(args) < 2:
         print(__doc__)
         return 2
     c = find(args[1])
@@ -652,6 +816,10 @@ def main(args: list[str]) -> int:
         print(f"Cần biết:\n{_bullets(notes)}" if notes else "")
         return 1 if problems else 0
     leads = of_client(read_leads(store), c.client)
+    if args[0] == "calls":
+        found = to_call(store, c, leads)
+        print(call_sheet(c, found) if found else "Chưa có ai để gọi.")
+        return 0
     if args[0] == "report":
         day = date.fromisoformat(args[2]) if len(args) > 2 else today
         print(week_report(c, leads, day - timedelta(days=day.weekday()), today))

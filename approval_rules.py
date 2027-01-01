@@ -19,7 +19,7 @@ from typing import Any
 import mail_channel
 import server
 
-VERSION = "bản 5"
+VERSION = "bản 6"
 STEP, ANSWER = "step", "answer"
 APPROVE, RETURN, PERSON = "approve", "return", "person"
 SAYS = {APPROVE: "DUYỆT", RETURN: "TRẢ LẠI để sửa", PERSON: "CHUYỂN NGƯỜI"}
@@ -310,6 +310,8 @@ def check(case: CaseFile) -> tuple[str, list[Finding]]:
             person("C11", f"tin trước chưa gửi hoặc gửi chưa đủ {STEP_GAP.days} ngày")
         if len(since) >= MAX_STEPS:
             person("C11", f"đã gửi {len(since)} tin liên tiếp mà khách chưa trả lời")
+        if (lead.get("country") or "VN") != "VN" and mail_channel.language(message) != "en":
+            give_back("C17", f"khách ở nước ngoài ({lead['country']}): viết cả thư bằng tiếng Anh")
         if not server._has_way_out(content):
             give_back("C14", "chưa có câu cho khách từ chối nhận tin")
     else:

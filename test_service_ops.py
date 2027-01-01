@@ -91,7 +91,7 @@ class Service(unittest.TestCase):
         self.articles = [{"id": "k1", "title": "[HỢP ĐỒNG] Công ty A", "status": "approved", "is_published": False, "description": TERMS}]
         self.profiles = [{"id": "k2", "title": "[KHÁCH THUÊ] Công ty A", "description": PROFILE}]
         self.leads, self.converted, self.talks = [], [], {}
-        self.docs, self.tasks, self.mails = [], [], []
+        self.docs, self.tasks, self.mails, self.research = [], [], [], {}
         for target, value in (
             ("_get", self.get),
             ("crm_create_document", lambda title, content, shared_to: self.docs.append((title, content)) or {"id": "d1"}),
@@ -109,6 +109,10 @@ class Service(unittest.TestCase):
         if path == "/api/leads/":
             at = params["offset"]
             return {"open_leads": {"open_leads": self.leads[at:at + 50]}, "close_leads": {"close_leads": []}}
+        if path == "/api/tasks/":
+            return {"tasks": [{"id": "r-" + params["lead"], "title": "[RESEARCH] x"}] if params["lead"] in self.research else []}
+        if path.startswith("/api/tasks/r-"):
+            return {"task_obj": {"description": self.research[path.split("r-")[1].strip("/")]}}
         if path == "/api/interactions/":
             return {"interactions": self.talks.get(params["lead"], [])}
         for x in self.leads + self.converted:
@@ -141,7 +145,7 @@ class Service(unittest.TestCase):
 
     def test_check_names_what_is_missing(self):
         self.assertEqual(so.check(contract())[0], [])
-        self.assertTrue(any("7–11%" in n for n in so.check(contract())[1]), so.check(contract())[1])
+        self.assertTrue(any("0.3–1.8 cuộc hẹn" in n for n in so.check(contract())[1]), so.check(contract())[1])
         self.profiles[0]["description"] = PROFILE.replace("1 Lê Lợi, TP.HCM", "[địa chỉ]")
         self.assertIn("Địa chỉ bưu chính", so.check(contract())[0][0])
         self.profiles.clear()
@@ -153,7 +157,7 @@ class Service(unittest.TestCase):
         self.assertEqual(set(self.events(2027, 1, 8, 9)) - {"campaign"}, {k for k in self.events(2027, 1, 8, 9) if k.startswith("ready")})
         self.assertNotIn("campaign", self.events(2027, 1, 8, 9))  # not started yet
         first = self.events(2027, 1, 11, 9)
-        self.assertEqual(first["campaign"][1:], ("Prospector", {"client": "Công ty A", "count": 10, "audience": "Công ty logistics ở TP.HCM"}))
+        self.assertEqual(first["campaign"][1:], ("Prospector", {"client": "Công ty A", "count": 10, "audience": "Công ty logistics ở TP.HCM", "country": "Việt Nam"}))
         self.assertFalse([k for k in first if k.startswith("week")])
         self.assertIn("week:2027-01-11", self.events(2027, 1, 20, 9))  # Monday was missed
         self.assertNotIn("fees:2027-01-11", self.events(2027, 2, 11, 9))  # the client may still object
@@ -164,11 +168,21 @@ class Service(unittest.TestCase):
         self.assertIn("fees:2027-02-10", after)
         self.assertIn("week:2027-03-08", after)
 
+    def test_the_search_also_runs_in_malaysia(self):
+        self.articles[0]["description"] = terms(**{"Thị trường": "Malaysia", "Ngôn ngữ": "Tiếng Anh", "Phí triển khai": "0", "Phí duy trì mỗi tháng": "0", "Phí mỗi cuộc hẹn": "0"})
+        self.assertEqual(self.events(2027, 1, 11, 9)["campaign"][2]["country"], "Malaysia")
+        problems, notes = so.check(so.contracts()[0])
+        self.assertEqual(problems, [])
+        self.assertTrue(any("chờ người duyệt" in n for n in notes))
+        self.assertFalse([n for n in notes if "ngôn ngữ khác" in n or "danh sách công ty" in n])
+
     def test_no_search_while_something_is_missing_or_abroad(self):
         self.profiles.clear()
         self.assertNotIn("campaign", self.events(2027, 1, 11, 9))
         self.profiles.append({"id": "k2", "title": "[KHÁCH THUÊ] Công ty A", "description": PROFILE})
         self.articles[0]["description"] = terms(**{"Thị trường": "Việt Nam; Mỹ"})
+        self.assertNotIn("campaign", self.events(2027, 1, 11, 9))
+        self.articles[0]["description"] = terms(**{"Thị trường": "Nhật"})
         self.assertNotIn("campaign", self.events(2027, 1, 11, 9))
         self.articles[0]["description"] = terms(**{"Gói": None})
         self.assertTrue(all(k.startswith("ready") for k in self.events(2027, 1, 20, 9)))
@@ -239,6 +253,55 @@ class Service(unittest.TestCase):
         self.assertIn("lan@a.vn", self.tasks[0][1])
         self.assertIn(text, self.mails[0][2])
 
+    def test_report_has_every_company_once(self):
+        self.leads = [lead("a", "qualified", "2027-01-15", 30), lead("b"), lead("c"), lead("d"), lead("e", marketing_consent="withdrawn"),
+                      lead("f", "no_show", "2027-01-15"), lead("late", created_at="2027-01-19T03:00:00Z")]
+        self.talks = {k: [{"direction": d, "created_at": "2027-01-13T03:00:00Z"} for d in way]
+                      for k, way in {"b": ["outbound", "inbound"], "c": ["outbound"], "e": ["outbound"]}.items()}
+        text = so.week_report(contract(), self.leads, date(2027, 1, 11), date(2027, 1, 19)).partition("## Tình trạng từng công ty")[2]
+        for row in ("Cty a | Cuộc hẹn đạt chuẩn", "Cty b | Đã phản hồi", "Cty c | Đã liên hệ, chưa phản hồi",
+                    "Cty d | Đang nghiên cứu hoặc chờ liên hệ", "Cty e | Không muốn nhận tin", "Cty f | Đã họp hoặc đã hẹn, không đạt"):
+            self.assertIn(row, text)
+        self.assertEqual(text.count("| Cty"), 6)
+
+    def test_who_may_be_called(self):
+        phone = {"phone": "+60 3-1234", "country": "MY"}
+        self.leads = [
+            lead("cold", **phone), lead("vn", **{**phone, "country": "VN"}), lead("unknown", **{**phone, "country": None}), lead("unread", **phone),
+            lead("wrote", **phone), lead("agreed", **{**phone, "marketing_consent": "given"}), lead("gone", **{**phone, "marketing_consent": "withdrawn"}),
+            lead("stop", **phone), lead("meets", "booked", "2027-01-15", **phone), lead("dead", **phone, status="closed"), lead("nophone", country="MY"),
+        ]
+        self.talks = {"wrote": [{"direction": "inbound", "created_at": "x", "body": "Tell me more"}], "stop": [{"direction": "inbound", "created_at": "x", "body": "please stop emailing"}]}
+        self.research = {x["id"]: "" for x in self.leads if x["id"] != "unread"}
+        names = lambda **t: [x["id"] for x, *_ in so.to_call(self.store, contract(**t), self.leads)]
+        abroad = {"Thị trường": "Malaysia", "Ngôn ngữ": "Tiếng Anh"}
+        self.assertEqual(names(), ["wrote", "agreed"])
+        self.assertEqual(names(**abroad), ["wrote", "agreed"])
+        self.assertEqual(names(**abroad, **{"Danh sách gọi": "cả khách chưa phản hồi"}), ["wrote", "agreed", "cold"])
+        self.assertEqual(names(**{"Danh sách gọi": "không"}), [])
+        for market in ("Việt Nam", "Việt Nam; Mỹ"):  # never a cold call in Vietnam
+            self.assertEqual(len(contract(**{"Thị trường": market, "Danh sách gọi": "cả khách chưa phản hồi"}).problems), 1)
+        self.assertEqual(len(contract(**{"Danh sách gọi": "tất cả"}).problems), 1)
+
+    def test_call_list(self):
+        self.profiles[0]["description"] = PROFILE + "\nEnglish: Company A moves goods.\n\nLỜI MỜI\n- Nhóm A: xem demo."
+        self.articles[0]["description"] = terms(**{"Thị trường": "Malaysia", "Ngôn ngữ": "Tiếng Anh", "Danh sách gọi": "cả khách chưa phản hồi"})
+        self.assertIn("calls:2027-01-12", self.events(2027, 1, 12, 9))
+        self.assertNotIn("calls:2027-01-16", self.events(2027, 1, 16, 9))  # Saturday
+        self.assertEqual(self.do(date(2027, 1, 12), step="calls"), "nobody to call")
+        self.assertEqual(self.tasks, [])
+        self.leads = [lead("a", phone="+60 3-1234", country="MY")]
+        self.research = {"a": "- 3 câu discovery:\n  1. How many venues?\n  2. Who owns Wi-Fi?\n- Đầu mối: bí mật"}
+        self.do(date(2027, 1, 12), step="calls")
+        text = self.tasks[0][1]
+        for part in ("Hello, this is [your name] calling from Lan, Công ty A, based in TP.HCM.", "short online call", "Company A moves goods.", "+60 3-1234", "- How many venues?", "- Who owns Wi-Fi?"):
+            self.assertIn(part, text)
+        for part in ("bí mật", "1.500.000", "xem demo"):
+            self.assertNotIn(part, text)
+        self.assertEqual(self.do(date(2027, 1, 13), step="calls"), "nobody to call")  # once per company
+        self.talks["a"] = [{"direction": "inbound", "created_at": "x", "body": "Yes"}]
+        self.assertEqual(self.do(date(2027, 1, 14), step="calls"), "1 to call")  # answered since: worth a second call
+
     def test_report_in_english(self):
         self.articles[0]["description"] = terms(**{"Ngôn ngữ báo cáo": "en"})
         self.leads = [lead("a", "no_show", "2027-01-15")]
@@ -251,7 +314,7 @@ class Service(unittest.TestCase):
         self.leads = [lead(f"n{n}", "no_show", "2027-01-15") for n in range(80)]
         self.do(date(2027, 1, 18), step="week", monday="2027-01-11")
         self.assertNotIn("NỘI DUNG GỬI KHÁCH", self.mails[0][2])
-        self.assertEqual(self.docs[0][1].count("Cty n"), 80)
+        self.assertEqual(self.docs[0][1].count("Cty n"), 160)  # a meeting and a status each
 
     def test_ready_tells_the_person(self):
         self.do(date(2027, 1, 8), step="ready")
@@ -286,7 +349,7 @@ class Service(unittest.TestCase):
             eb.poll_once(self.store, True)
             self.store.set_meta("service_read", 0)
             eb.poll_once(self.store, True)
-            self.assertEqual(sorted(e["action"] for e in self.store.recent(9)), ["campaign", "service"])
+            self.assertEqual(sorted(e["action"] for e in self.store.recent(9)), ["campaign", "service", "service"])
             self.store.set_meta("service_read", 0)
             with mock.patch.object(so, "contracts", side_effect=RuntimeError("x")):
                 eb.poll_once(self.store, True)
@@ -294,13 +357,14 @@ class Service(unittest.TestCase):
         self.assertEqual({e["action"]: e["state"] for e in self.store.recent(9)}, {"service": "done", "campaign": "queued"})
 
     def test_campaign_waits_for_the_person_and_names_the_client(self):
-        self.store.add(eb._event("campaign:x:1", "campaign", "Prospector", client="Công ty A", count=10, audience="Logistics"))
+        self.store.add(eb._event("campaign:x:1", "campaign", "Prospector", client="Công ty A", count=10, audience="Logistics", country="Malaysia"))
         self.store.set_meta("waiting", eb.MAX_WAITING)
         self.assertIsNone(self.store.next_turn(eb.may_start(self.store)))
         self.store.set_meta("waiting", 0)
         event = self.store.next_turn(eb.may_start(self.store))
         text = eb.prompt("campaign", eb.json.loads(event["data"]))
         self.assertIn('tối đa 10 lead, client="Công ty A"', text)
+        self.assertIn("Nước: Malaysia", text)
 
 
 if __name__ == "__main__":

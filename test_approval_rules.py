@@ -91,6 +91,16 @@ class Layer1(unittest.TestCase):
         self.verdict(case(view=view(content=english), history=[inbound("Hello, what is your price? Thank you")]), rules.APPROVE)
         self.verdict(case(view=view(content=english), history=[inbound("Dear Sell-ai\nI need information about your product.\nThank")]), rules.APPROVE)
 
+    def test_abroad_the_first_mail_is_in_english(self):
+        english = ("Dear Minh,\n\nWe saw that Minh Phat runs 12 venues and that guests find you through many partners. Our team finds the right "
+                   "companies, writes to each of them and brings you to a first meeting. How do you find new customers?\n\n"
+                   "If you'd rather not hear from me, just reply 'stop'.\n\nBest regards,\nSell AI team\n0988 716 092 | https://sell-ai.store")
+        abroad = {**step().lead, "country": "MY"}
+        self.verdict(step(lead=abroad), rules.RETURN, "C17")
+        self.verdict(step(lead=abroad, content=english), rules.APPROVE)
+        self.verdict(step(lead={**abroad, "country": "VN"}), rules.APPROVE)
+        self.verdict(step(lead={**abroad, "marketing_consent": ""}), rules.RETURN, "C0", "C17")  # mended before a person sees it
+
     def test_the_answer_must_be_to_this_mail(self):
         for c, *names in (
             (case(history=[inbound(), outbound("2026-12-31T11:00:00Z")]), "C3"),  # already answered
