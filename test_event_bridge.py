@@ -414,10 +414,11 @@ class Bridge(unittest.TestCase):
     def test_morning_report_needs_no_bot(self):
         now = datetime(2026, 12, 28, 8, tzinfo=eb.TZ)
         old, new = "2026-12-20T00:00:00Z", "2026-12-27T00:00:00Z"
-        rows = [lead(LEAD, created_at=new), lead("b", created_at=old, custom_fields={"khach_thue": "AWING"}),
+        rows = [lead(LEAD, created_at=new, company_name="A", custom_fields={"khach_thue": "Sell AI", "sql_status": "booked", "sql_meeting_date": "2026-12-29"}), lead("b", created_at=old, custom_fields={"khach_thue": "AWING", "sql_status": "booked", "sql_meeting_date": "2026-12-25"}),
                 lead("c", created_at=new, custom_fields={}), lead("d", title="X [DEMO]", created_at=new)]
         tasks = [{"id": str(n), "title": t, "due_date": d, "lead": None} for n, (t, d) in enumerate((
-            ("[HUMAN] Gọi A", "2026-12-26"), ("[HUMAN] Gọi B", None), ("[HUMAN] Gọi [DEMO]", "2026-12-26"), ("[LIFE] D+3 (A)", "2026-12-28")))]
+            ("[HUMAN] Gọi A", "2026-12-26"), ("[HUMAN] Gọi B", None), ("[HUMAN] Gọi [DEMO]", "2026-12-26"), ("[LIFE] D+3 (A)", "2026-12-28"),
+            ("[DELIV] 1. Brief", "2026-12-27"), ("[DELIV] 2. Chạy", "2027-01-10")))]
 
         def get(path, params):
             if path == "/api/leads/":
@@ -436,8 +437,8 @@ class Bridge(unittest.TestCase):
         self.store._run("UPDATE event SET updated=?", now.timestamp() - 60)
         self.store.set_meta("leads", json.dumps({"address": {"AWING": 3}}))
         text = eb.morning_report(self.store, now)
-        for part in ("Địa chỉ bưu chính trong hồ sơ khách thuê, có rồi bot mới viết thư đầu: AWING (3 lead đang chờ)", "1. Duyệt 1 yêu cầu: Gửi D+0 — A\n", "2. Gửi tay rồi đóng, hoặc hủy 1 tin đã duyệt mà chưa gửi: Gửi D+0 — B\n", "KHÔNG gửi lại: Bản cũ", "3. Làm 1 việc đến hạn: Gọi A (trễ từ 26/12)\n",
-                     "VIỆC KHÁC\n- Điền dòng Địa chỉ", "\n- Kiểm tra 1 bước bị dừng: Content task:x", "1 deal đứng yên lâu: Deal cũ", "chưa có hạn: Gọi B", "cho 1 lead; để trống",
+        for part in ("Địa chỉ bưu chính trong hồ sơ khách thuê, có rồi bot mới viết thư đầu: AWING (3 lead đang chờ)", "1. Chuẩn bị 1 cuộc hẹn sắp tới: A (29/12)\n", "2. Duyệt 1 yêu cầu: Gửi D+0 — A\n", "3. Gửi tay rồi đóng, hoặc hủy 1 tin đã duyệt mà chưa gửi: Gửi D+0 — B\n", "KHÔNG gửi lại: Bản cũ", "VIỆC KHÁC\n- Làm 1 việc đến hạn: Gọi A (trễ từ 26/12)\n",
+                     "Ghi kết quả 1 cuộc hẹn đã qua ngày (đã họp, khách không tới): X (25/12)", "Xử lý 1 việc triển khai hoặc hỗ trợ đến hạn: [DELIV] 1. Brief (từ 27/12)", "\n- Điền dòng Địa chỉ", "\n- Kiểm tra 1 bước bị dừng: Content task:x", "1 deal đứng yên lâu: Deal cũ", "chưa có hạn: Gọi B", "cho 1 lead; để trống",
                      "- 1 mốc nhắc khác", "- AWING: 1 lead (0 mới), đã gửi thư cho 0", "- Sell AI: 1 lead (1 mới), đã gửi thư cho 1 (1 mới)",
                      "Deal đang mở: 2", "Chưa đặt mục tiêu"):
             self.assertIn(part, text)
@@ -472,8 +473,9 @@ class Bridge(unittest.TestCase):
         tasks = [{"id": d, "lead": {"id": LEAD}, "due_date": due, "title": f"[LIFE] {d}"}
                  for d, due in (("D+7", "2027-01-03"), ("D+3", "2026-12-30"))]
 
-        def due(*history, views=(), now=now, tasks=tasks):
-            with mock.patch.object(eb.server, "_get", return_value={"tasks": tasks, "tasks_count": len(tasks)}), \
+        def due(*history, views=(), now=now, tasks=tasks, meeting=None):
+            with mock.patch.object(eb.server, "_get", return_value={
+                    "tasks": tasks, "tasks_count": len(tasks), "lead_obj": {"custom_fields": {"sql_status": meeting}}}), \
                     mock.patch.object(eb.server, "_lead_interactions", return_value=list(history)):
                 return [e["key"] for e in eb.followup_events(list(views), now)]
 
@@ -491,6 +493,67 @@ class Bridge(unittest.TestCase):
         self.assertEqual(due(sent, views=[view("pending")]), [])
         self.assertEqual(due(sent, views=[view("sent")]), ["life:D+3:2026-12-30"])
         self.assertEqual(due(sent, tasks=tasks[:1]), [])  # D+3 done, D+7 not due
+        self.assertEqual(due(sent, meeting="booked"), [])
+        self.assertEqual(due(sent, meeting="no_show"), ["life:D+3:2026-12-30"])
+
+        # "Not now": the day to ask again takes the place of the steps, and that answer itself does not stop it.
+        later = [{**tasks[1], "id": "again", "title": "[LIFE] Hẹn lại — X", "created_at": "2026-12-28T05:00:00Z"}]
+        self.assertEqual(due(sent, reply(), tasks=tasks + later), ["life:again:2026-12-30"])
+        self.assertEqual(due(reply(), tasks=later), ["life:again:2026-12-30"])
+        self.assertEqual(due(sent, reply(at="2026-12-29T02:00:00Z"), tasks=later), [])  # wrote again since
+        self.assertEqual(due(sent, reply(), tasks=tasks + [{**later[0], "due_date": "2027-03-01"}]), [])
+
+    def test_customer_we_answered_is_nudged_when_silent(self):
+        made, moved, tasks = [], [], []
+        self.patch(eb.server, "crm_create_task", lambda title, text, due_date, lead: made.append((title, due_date)))
+        self.patch(eb.server, "crm_update_task", lambda id, due_date: moved.append((id, due_date)))
+        self.patch(eb.server, "_get", lambda path, params=None: {"lead_obj": {"id": LEAD, "title": "X", **state}} if "/leads/" in path else
+                   {"tasks": tasks[params["offset"]:], "tasks_count": len(tasks)})
+        state = {}
+
+        def sent(ticket="[DUYỆT] Trả lời — X #ab12", day=4):
+            made.clear(), moved.clear()
+            with mock.patch.object(eb, "datetime", wraps=datetime) as clock:
+                clock.now.return_value = datetime(2027, 1, day, 9, tzinfo=eb.TZ)
+                return eb.keep_up(view("sent", ticket=ticket))
+
+        self.assertEqual(sent(), 2)  # Monday
+        self.assertEqual([(t[:10], d) for t, d in made], [("[LIFE] D+3", "2027-01-07"), ("[LIFE] D+7", "2027-01-11")])
+        sent(day=6)
+        self.assertEqual([d for _, d in made], ["2027-01-11", "2027-01-13"])  # not on a Saturday
+        sent(day=29)
+        self.assertEqual([d for _, d in made], ["2027-02-01", "2027-02-15"])  # not in Tết
+        self.assertEqual(sent("[DUYỆT] Gửi D+0 — X"), 0)
+        self.assertEqual(sent("[DUYỆT] Tóm tắt buổi gặp — X"), 0)
+
+        # Steps still open are moved on, never back and never doubled.
+        tasks[:] = [{"id": "a", "title": "[LIFE] D+3 — Nhắc", "due_date": "2027-01-05"}, {"id": "b", "title": "[LIFE] D+7 — Cuối", "due_date": "2027-01-20"}]
+        sent()
+        self.assertEqual((made, moved), ([], [("a", "2027-01-07")]))
+        tasks.append({"id": "c", "title": "[LIFE] Hẹn lại — X", "due_date": "2027-03-01"})
+        self.assertEqual(sent(), 0)
+        tasks.clear()
+        for state in ({"marketing_consent": "withdrawn"}, {"status": "converted"}):
+            self.assertEqual((sent(), made), (0, []))
+
+    def test_answer_that_went_out_plans_the_nudges(self):
+        with mock.patch.object(eb, "keep_up", return_value=2) as keep_up:
+            self.read(view("sent", ticket="[DUYỆT] Trả lời — X #ab12"))
+            eb.run_direct(self.store)
+        self.assertEqual(keep_up.call_args.args[0]["lead_id"], LEAD)
+        self.assertEqual(self.states(), {"sent": "done"})
+
+    def test_meetings(self):
+        def events(status, day, now, **more):
+            row = lead(LEAD, custom_fields={"sql_status": status, "sql_meeting_date": day}, **more)
+            return [e["action"] for e in eb.meeting_events([row], datetime(2027, 1, now, 9, tzinfo=eb.TZ))]
+
+        self.assertEqual([events("booked", "2027-01-11", d) for d in (7, 8, 10, 11)], [[], ["remind"], ["remind"], []])  # a Monday
+        self.assertEqual([events("no_show", "2027-01-11", d) for d in (11, 18, 19)], [["no_show"], ["no_show"], []])
+        for other in (events("held", "2027-01-11", 8), events("booked", None, 8), events("booked", "mai", 8),
+                      events("booked", "2027-01-11", 8, title="[DEMO] X"), events("booked", "2027-01-11", 8, marketing_consent="withdrawn")):
+            self.assertEqual(other, [])
+        self.assertEqual(list(eb.meeting_events([lead(LEAD)], datetime(2027, 1, 8, 7, tzinfo=eb.TZ))), [])
 
     def test_scheduled_turn_that_failed_starts_over(self):
         self.store.add(eb._event("life:t:2026-12-28", "followup", eb.LIFECYCLE, task_id="t", lead_id="l"))
@@ -627,7 +690,7 @@ class Bridge(unittest.TestCase):
         self.assertEqual(poll(), {"task:t": 4})
 
     def test_every_prompt_fills_with_ids_only(self):
-        ids = dict.fromkeys(("ticket_id", "kind", "interaction_id", "lead_id", "opportunity_id", "task_id", "short", "tasks", "questions"), "ID")
+        ids = dict.fromkeys(("ticket_id", "kind", "interaction_id", "lead_id", "opportunity_id", "task_id", "short", "day", "tasks", "questions"), "ID")
         for text in eb.PROMPTS.values():
             self.assertNotIn("{", text.format(**ids))
 

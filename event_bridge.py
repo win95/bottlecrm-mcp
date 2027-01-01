@@ -23,6 +23,10 @@ back, in the Strategy Manager's name; what the rules leave to a person stays wit
 person. Trouble trips the breaker (`trip`), and everything goes to the person again
 until one runs `resume`. With "shadow" the outcome is only written down.
 
+A customer we answered who then goes silent is nudged after 3 and 7 days (`keep_up`),
+one who said "later" is asked again on the day noted, and a meeting is confirmed the
+working day before and offered again after a no-show. All of it asks for approval first.
+
 A form sent from our site is told to a person at once. The service sold to client
 companies (service_ops.py): from an approved contract come a
 weekly search for new leads, the weekly report, the fee statement and two reviews by the
@@ -48,6 +52,7 @@ the weekly search and the reviews, whose client and audience come from an approv
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -61,7 +66,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from email.utils import getaddresses
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -116,6 +121,10 @@ DAY_START = os.environ.get("BRIDGE_DAY_START", "08:00")
 MORNING_WINDOW = timedelta(minutes=10)  # room for a slow or failing CRM read
 TZ = ZoneInfo(os.environ.get("BRIDGE_TZ", "Asia/Ho_Chi_Minh"))
 FOLLOWUP_GAP = timedelta(days=3)  # between two messages to one lead, also when the first went out late
+# No nudge of ours falls on these days, "first:last" and several with commas; Tết 2027.
+HOLIDAYS = tuple(tuple(map(date.fromisoformat, span.strip().split(":")))
+                 for span in os.environ.get("BRIDGE_HOLIDAYS", "2027-02-04:2027-02-14").split(",") if span.strip())
+NO_SHOW_DAYS = 7  # an older no-show is for a person
 
 MAIL_POLL = 60  # seconds between looks at the mailbox
 MAIL_REFUSED_WAIT = 900  # after the mail server refused the login: more tries would lock the account
@@ -139,7 +148,7 @@ STRATEGY_EMAIL = "strategy-agent@sell-ai.store"
 COACH = "Sales Coach"  # answers questions; the morning report needs no bot
 # Safe to start over when the turn itself failed: they only read, or ask for an
 # approval that crm_request_approval will not create twice.
-RESTARTABLE = ("followup", "judge")
+RESTARTABLE = ("followup", "again", "judge")
 # So is any turn that only used these; a tool not listed here may have written.
 READING = re.compile(r"(read|grep|glob|list)\b|[\w-]+\.(crm_(list|get|check)_\w+|crm_health|prospect_\w+)$", re.I)
 # What OpenMausBot itself writes between the bot's tools.
@@ -249,7 +258,22 @@ PROMPTS = {
         "[EVENT từ CRM] Task [LIFE] đến hạn: task_id={task_id}, lead_id={lead_id}. Tin trước đã gửi, "
         "khách chưa trả lời.\n"
         "- Theo skill crm-ai-after-approval mục 4 \"Mốc kế tiếp\": crm_get_task và crm_list_interactions để "
-        "kiểm tra lại, rồi xin duyệt gửi đúng mốc này."
+        "kiểm tra lại, rồi xin duyệt gửi đúng mốc này, title \"Gửi D+3 — <Công ty> #{short}\" (mốc D+7 thì ghi D+7)."
+    ),
+    "again": (
+        "[EVENT từ CRM] Tới ngày hẹn lại với khách: task_id={task_id}, lead_id={lead_id}.\n"
+        "- Theo skill crm-ai-after-approval mục 4 \"Hẹn lại\": crm_get_task và crm_list_interactions, rồi xin duyệt "
+        "một tin, title \"Hẹn lại — <Công ty> #{short}\", followup_task_id = task này."
+    ),
+    "remind": (
+        "[EVENT từ CRM] Sắp tới buổi họp ngày {day} với khách: lead_id={lead_id}.\n"
+        "- Theo skill crm-ai-after-approval mục 4 \"Trước buổi họp\": xin duyệt một tin nhắc, "
+        "title \"Nhắc hẹn — <Công ty> #{short}\"."
+    ),
+    "no_show": (
+        "[EVENT từ CRM] Khách không tới buổi họp ngày {day}: lead_id={lead_id}.\n"
+        "- Theo skill crm-ai-after-approval mục 4 \"Khách lỡ hẹn\": xin duyệt một tin mời đổi lịch, "
+        "title \"Đổi lịch hẹn — <Công ty> #{short}\"."
     ),
     "judge": (
         "[CHẤM YÊU CẦU DUYỆT] ticket_id={ticket_id}, lead_id={lead_id}. Chỉ đọc và trả lời, không ghi, không tạo, "
@@ -299,8 +323,8 @@ PROMPTS = {
 # what a person decided, daily work, then leads. A lead already begun is finished
 # before the next one starts.
 RANK = {
-    "reply": 0, "mail": 0, "ticket": 0, "order": 1, "rejected": 2, "approved": 3, "won": 3, "judge": 4,
-    "review": 4, "followup": 4, "mkt": 6, "research": 7, "lead": 8, "campaign": 9,
+    "reply": 0, "mail": 0, "ticket": 0, "remind": 1, "order": 1, "rejected": 2, "approved": 3, "won": 3, "judge": 4,
+    "review": 4, "followup": 4, "again": 4, "no_show": 4, "mkt": 6, "research": 7, "lead": 8, "campaign": 9,
 }
 LEAD_WORK = ("lead", "research", "mkt")
 HOT_RANK = 5  # lead work for somebody who contacted us
@@ -586,9 +610,26 @@ def reply_events(views: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
                 yield _event(f"reply:{i['id']}", "reply", LIFECYCLE, interaction_id=i["id"], lead_id=lead)
 
 
+def _short(key: str) -> str:
+    """Tells apart two requests to one lead that would have the same title."""
+    return hashlib.sha256(key.encode()).hexdigest()[:4]
+
+
+def _is_later(task: dict[str, Any]) -> bool:
+    """"[LIFE] Hẹn lại — X": the customer said not now, and the day to ask again."""
+    return rules.norm(task["title"]).startswith("[life] hẹn lại")
+
+
+def _meeting_stands(lead_id: str) -> bool:
+    """A meeting is agreed or took place, so a nudge would only confuse."""
+    lead = server._get(f"/api/leads/{lead_id}/")["lead_obj"]
+    return (lead.get("custom_fields") or {}).get("sql_status") in ("booked", "held", *server._MEETING_BY_PERSON)
+
+
 def followup_events(views: list[dict[str, Any]], now: datetime) -> Iterator[dict[str, Any]]:
     """The next [LIFE] step of a lead, once it is due, the step before it went out
-    long enough ago, and the customer has not answered."""
+    long enough ago, and the customer has not answered. A day to ask again takes the
+    place of the steps."""
     if not in_day(now):
         return
     busy = {_uid(v["lead_id"]) for v in views if v["kind"] == "send" and v["decision"] in ("pending", "approved")}
@@ -598,16 +639,91 @@ def followup_events(views: list[dict[str, Any]], now: datetime) -> Iterator[dict
         if lead and task["due_date"] and task["title"].strip().upper().startswith("[LIFE]"):
             steps.setdefault(lead, []).append(task)
     for lead, tasks in steps.items():
-        task = min(tasks, key=lambda t: t["due_date"])
+        task = min([t for t in tasks if _is_later(t)] or tasks, key=lambda t: t["due_date"])
         if lead in busy or task["due_date"] > now.date().isoformat():
             continue
         history = server._lead_interactions(lead)
         sent = [i["created_at"] for i in history if i["direction"] == "outbound"]
         # A customer who wrote first gets follow-ups too, once our answer went unanswered.
-        if not sent or any(i["direction"] == "inbound" and i["created_at"] > max(sent) for i in history):
+        # "Later" is itself an answer, so there only what came after it counts.
+        later = _is_later(task)
+        since = task["created_at"] if later else max(sent, default=None)
+        if not since or any(i["direction"] == "inbound" and i["created_at"] > since for i in history):
             continue
-        if now.date() >= (datetime.fromisoformat(max(sent)).astimezone(TZ) + FOLLOWUP_GAP).date():
-            yield _event(f"life:{task['id']}:{task['due_date']}", "followup", LIFECYCLE, task_id=task["id"], lead_id=lead)
+        if sent and now.date() < (datetime.fromisoformat(max(sent)).astimezone(TZ) + FOLLOWUP_GAP).date():
+            continue
+        if _meeting_stands(lead):
+            continue
+        key = f"life:{task['id']}:{task['due_date']}"
+        yield _event(key, "again" if later else "followup", LIFECYCLE, task_id=task["id"], lead_id=lead, short=_short(key))
+
+
+def _working_day(day: date) -> date:
+    while day.weekday() > 4 or any(first <= day <= last for first, last in HOLIDAYS):
+        day += timedelta(days=1)
+    return day
+
+
+def keep_up(view: dict[str, Any]) -> int:
+    """After an answer of ours went out: the two nudges for a customer who then goes
+    silent, as [LIFE] tasks, which followup_events takes from there. Steps still open
+    are moved, not doubled, so this may run twice."""
+    lead_id = _uid(view["lead_id"])
+    if not lead_id or not re.match(r"\[duyệt\] (trả lời|đổi lịch hẹn) ?[—–-]", rules.norm(view["ticket"])):
+        return 0
+    lead = server._get(f"/api/leads/{lead_id}/")["lead_obj"]
+    if lead.get("marketing_consent") == server._STOPPED or rules.norm(lead.get("status")) in ("converted", "recycled", "closed", "dead"):
+        return 0
+    tasks = [t for t in _rows("/api/tasks/", "tasks", "tasks_count", search="[LIFE]", lead=lead_id,
+                              status=server._task_statuses("open"), slim=True) if t["title"].strip().upper().startswith("[LIFE]")]
+    if any(map(_is_later, tasks)):
+        return 0  # a day is agreed
+    today = datetime.now(TZ).date()
+    for step, name in ((3, "Nhắc sau thư trả lời"), (7, "Nhắc lần cuối sau thư trả lời")):
+        due = _working_day(today + timedelta(days=step)).isoformat()
+        task = next((t for t in tasks if re.match(rf"\[life\] ?d\+{step}\b", rules.norm(t["title"]))), None)
+        if not task:
+            server.crm_create_task(
+                f"[LIFE] D+{step} — {name} ({service_ops.company(lead)[:100]})",
+                "Khách đã trao đổi với mình rồi im lặng sau thư trả lời. Ý của mốc: đọc lại trao đổi, nối tiếp đúng việc "
+                "đang nói dở, một câu hỏi dễ trả lời.\nChờ duyệt trước khi gửi.", due_date=due, lead=lead_id)
+        elif (task["due_date"] or "") < due:
+            server.crm_update_task(task["id"], due_date=due)
+    return 2
+
+
+def _meeting(lead: dict[str, Any]) -> tuple[str, date] | None:
+    """(state, day) of a real lead's meeting."""
+    fields = lead.get("custom_fields") or {}
+    if "[DEMO]" in (lead.get("title") or "").upper() or lead.get("is_sample") or not fields.get("sql_meeting_date"):
+        return None
+    try:
+        return fields.get("sql_status") or "", date.fromisoformat(str(fields["sql_meeting_date"])[:10])
+    except ValueError:  # typed by hand
+        return None
+
+
+def meeting_events(leads: list[dict[str, Any]], now: datetime) -> Iterator[dict[str, Any]]:
+    """A word to the customer on the working day before a meeting, and one offer of
+    another day after a no-show."""
+    if not in_day(now):
+        return
+    today = now.date()
+    for lead in leads:
+        if not (found := _meeting(lead)) or lead.get("marketing_consent") == server._STOPPED:
+            continue
+        state, day = found
+        before = day - timedelta(days=1)
+        while before.weekday() > 4:
+            before -= timedelta(days=1)
+        if state == "booked" and before <= today < day:
+            action = "remind"
+        elif state == "no_show" and timedelta(0) <= today - day <= timedelta(days=NO_SHOW_DAYS):
+            action = "no_show"
+        else:
+            continue
+        key = f"meeting:{lead['id']}:{day}:{action}"
+        yield _event(key, action, LIFECYCLE, lead_id=lead["id"], day=f"{day:%d/%m/%Y}", short=_short(key))
 
 
 def in_day(now: datetime) -> bool:
@@ -653,14 +769,23 @@ def morning_report(store: Store, now: datetime) -> str:
     human = sorted((t for t in tasks if t["title"].upper().startswith("[HUMAN]")), key=lambda t: t["due_date"] or "9999")
     due = [t for t in human if t["due_date"] and t["due_date"] <= today]
     later = [t["title"][7:].strip() for t in human if t not in due]
+    serving = [t for t in tasks if t["title"].upper().startswith(("[DELIV", "[SUP")) and t["due_date"] and t["due_date"] <= today]
+    booked = sorted((m[1], service_ops.company(x)) for x in leads if (m := _meeting(x)) and m[0] == "booked")
+    soon = _working_day(now.date() + timedelta(days=1))
+    coming = [f"{name} ({d:%d/%m})" for d, name in booked if now.date() <= d <= soon]
+    unsaid = [f"{name} ({d:%d/%m})" for d, name in booked if d < now.date()]
     halted = store._all(
         "SELECT * FROM event WHERE state IN ('failed', 'needs_human') AND updated>? ORDER BY updated DESC", since.timestamp())
     address = json.loads(store.meta("leads") or "{}").get("address") or {}
     todo = [text for found, text in (
+        (coming, f"Chuẩn bị {len(coming)} cuộc hẹn sắp tới: {some(coming)}"),
         (tickets["pending"], f"Duyệt {len(tickets['pending'])} yêu cầu: {some(tickets['pending'])}"),
         (unsent, f"Gửi tay rồi đóng, hoặc hủy {len(unsent)} tin đã duyệt mà chưa gửi: {some(unsent)}"),
         (due, f"Làm {len(due)} việc đến hạn: " + some([
             t["title"][7:].strip() + (f" (trễ từ {day(t['due_date'])})" if t["due_date"] < today else "") for t in due])),
+        (unsaid, f"Ghi kết quả {len(unsaid)} cuộc hẹn đã qua ngày (đã họp, khách không tới): {some(unsaid)}"),
+        (serving, f"Xử lý {len(serving)} việc triển khai hoặc hỗ trợ đến hạn: " + some([
+            f"{t['title']} (từ {day(t['due_date'])})" for t in sorted(serving, key=lambda t: t["due_date"])])),
         (address, "Điền dòng Địa chỉ bưu chính trong hồ sơ khách thuê, có rồi bot mới viết thư đầu: "
          + some([f"{name} ({n} lead đang chờ)" for name, n in address.items()])),
         (halted, f"Kiểm tra {len(halted)} bước bị dừng: " + some([f"{e['bot'] or 'hệ thống'} {e['key'][:60]}" for e in halted])),
@@ -911,12 +1036,13 @@ def handle_direct(store: Store, event: dict[str, Any], data: dict[str, Any]) -> 
         note(ticket, text)
         return "notified" + (f", not sent: {why}" if why else "")
     done = server.crm_log_outreach(ticket)
+    nudges = keep_up(server.crm_check_approval(ticket))
     text = "Đã ghi tin này vào lead" + (" (đã ghi từ trước)." if done["duplicate"] else ".")
     if done.get("warnings"):
         note(ticket, f"{text} Cần xem lại: {'; '.join(done['warnings'])}"[:1500])
     else:
         note(ticket, text, mention=False)
-    return f"interaction {done['interaction_id']}"
+    return f"interaction {done['interaction_id']}" + (", nudges planned" if nudges else "")
 
 
 def shown(view: dict[str, Any]) -> str:
@@ -1667,7 +1793,8 @@ def prompt(action: str, data: dict[str, Any]) -> str:
         return ORDER.format(**data)
     if action == "campaign":
         return CAMPAIGN.format(**data) + RULES
-    return PROMPTS[action].format(**data) + RULES
+    # An event queued by an older version may lack "short".
+    return PROMPTS[action].format(**{"short": _short(json.dumps(data, sort_keys=True)), **data}) + RULES
 
 
 def run_turn(store: Store, event: dict[str, Any]) -> None:
@@ -1766,7 +1893,9 @@ def poll_once(store: Store, slow: bool) -> None:
             if HANDOFF:
                 store.refresh_leads(events)
                 collect(store, "handoff", events)
-            collect(store, "orders", (_event(k, a, b, **d) for k, a, b, d in service_ops.orders(open_leads())), baseline=False)
+            leads = list(open_leads())
+            collect(store, "orders", (_event(k, a, b, **d) for k, a, b, d in service_ops.orders(iter(leads))), baseline=False)
+            collect(store, "meetings", meeting_events(leads, now), baseline=False)
             store.set_meta("leads_read", time.time())
         if in_day(now) and time.time() - float(store.meta("service_read") or 0) >= SERVICE_POLL:
             store.set_meta("service_read", time.time())
