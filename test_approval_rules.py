@@ -145,6 +145,10 @@ class Layer1(unittest.TestCase):
             (step(content=HELLO.replace("anh Minh", "anh"), lead={**base.lead, "marketing_consent": ""}), rules.RETURN, "C0", "C7"),
             (step(content="Tiêu đề: Khách mới\n\n" + HELLO.replace("Chào anh Minh", "Chào anh/chị"),
                   lead={**base.lead, "marketing_consent": "", "first_name": None}), rules.RETURN, "C0", "C6", "C9"),
+            # The switch for cold leads: the first mail only, and every other rule stays.
+            (step(cold_first=True, lead={**base.lead, "marketing_consent": "", "first_name": None}), rules.APPROVE),
+            (step(3, history=sent, cold_first=True, lead={**base.lead, "marketing_consent": ""}), rules.PERSON, "C0"),
+            (step(cold_first=True, lead={**base.lead, "marketing_consent": "withdrawn"}), rules.PERSON, "C3"),
             (step(content=HELLO.replace("12 chi nhánh", "15 chi nhánh")), rules.RETURN, "C8"),
             (step(content=HELLO.replace("Anh đang", "Giá tham khảo từ 5–8 triệu đồng. Anh đang")), rules.RETURN, "C8"),
             (step(content=HELLO.replace("không muốn nhận tin nữa", "cần")), rules.RETURN, "C14"),

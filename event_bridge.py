@@ -74,6 +74,8 @@ MAX_TURNS = int(os.environ.get("BRIDGE_MAX_TURNS_PER_HOUR", "10"))
 HANDOFF = os.environ.get("BRIDGE_HANDOFF", "0") == "1"
 # "on": decide by rule; "shadow": only say on the ticket what the rules would decide.
 AUTO_APPROVE = os.environ.get("BRIDGE_AUTO_APPROVE", "off").strip().lower()
+# "1": also the first mail to a cold lead. Follow-ups to one always wait for the person.
+AUTO_COLD = os.environ.get("BRIDGE_AUTO_COLD", "0") == "1"
 APPROVER_TOKEN_FILE = os.environ.get("BRIDGE_APPROVER_TOKEN_FILE", "/run/secrets/approver-token")
 MAX_JUDGE_FAILURES = 3  # in a row, then the breaker trips
 HUMAN = os.environ.get("BRIDGE_HUMAN", "admin")  # local part of the CRM email
@@ -883,7 +885,7 @@ def case_file(store: Store, view: dict[str, Any]) -> rules.CaseFile:
         view=view, lead=lead, history=server._lead_interactions(lead_id), client=client, other_names=names,
         tasks=list(_rows("/api/tasks/", "tasks", "tasks_count", lead=lead_id)), requests=approvals(),
         mails={m["key"]: m for m in store._all("SELECT * FROM mail_in WHERE lead=?", lead_id)},
-        bots=BOT_EMAILS | {BOT_EMAIL}, approver=STRATEGY_EMAIL, cannot_send=cannot,
+        bots=BOT_EMAILS | {BOT_EMAIL}, approver=STRATEGY_EMAIL, cannot_send=cannot, cold_first=AUTO_COLD,
         approved_today={t: sum(v["type"] == t for v in good) for t in (rules.STEP, rules.ANSWER)},
         answered_today=sum(v["type"] == rules.ANSWER and v["lead"] == lead_id for v in good),
         returned=sum(v["verdict"] == rules.RETURN and v["ticket"] == view["ticket_id"] for v in past),
@@ -1666,7 +1668,7 @@ def trial(store: Store) -> None:
         return
     rows = [v for v in store.verdicts() if "[DEMO]" not in v["name"].upper()]
     state = "on" if deciding(store) else f"STOPPED since {store.meta('breaker')}" if AUTO_APPROVE == "on" else "trial, decides nothing"
-    print(f"approval by rule: {state}, {rules.VERSION}")
+    print(f"approval by rule: {state}, {rules.VERSION}, first mail to cold leads: {'by rule' if AUTO_COLD else 'by the person'}")
     print(f"  {len(rows)} judged: " + ", ".join(
         f"{sum(v['verdict'] == k for v in rows)} {k}" for k in (rules.APPROVE, rules.RETURN, rules.PERSON)))
     for v in rows[:5]:

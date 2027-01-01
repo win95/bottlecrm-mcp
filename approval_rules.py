@@ -50,6 +50,7 @@ class CaseFile:
     approved_today: dict[str, int] = field(default_factory=dict)
     answered_today: int = 0  # answers to this lead
     returned: int = 0  # how often this ticket was sent back
+    cold_first: bool = False  # the switch: a first mail to somebody who never asked for one may pass
     cannot_send: str | None = None  # why event_bridge.ready_mail refuses it
     now: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -281,8 +282,10 @@ def check(case: CaseFile) -> tuple[str, list[Finding]]:
 
     if kind == STEP:
         step = int(_STEP_TITLE.match(unicodedata.normalize("NFC", view["ticket"]))[1])
-        if not (lead.get("last_enquiry_at") or lead.get("marketing_consent") == "given"
-                or any(_mail_of(case, i) or not _bot(case, i) for i in inbound)):
+        cold = not (lead.get("last_enquiry_at") or lead.get("marketing_consent") == "given"
+                    or any(_mail_of(case, i) or not _bot(case, i) for i in inbound))
+        allowed = cold and case.cold_first and step == 0
+        if cold and not allowed:
             person("C0", "chưa có căn cứ liên hệ: khách chưa tự tìm đến và chưa ai ghi khách đồng ý nhận tin")
         task = next((t for t in case.tasks if t["id"] == view["followup_task_id"]), None)
         if not task or not re.match(rf"\s*\[LIFE\]\s*D\+{step}\b", task["title"], re.I):
@@ -298,7 +301,8 @@ def check(case: CaseFile) -> tuple[str, list[Finding]]:
             person("C5", "người nhận khác email trên lead")
         first = (lead.get("first_name") or "").strip()
         if not first:
-            person("C6", "lead chưa có tên người liên hệ")
+            if not allowed:  # a company's public address often comes without a name
+                person("C6", "lead chưa có tên người liên hệ")
         elif not _has_name(content.strip().partition("\n")[0], first.split()[-1]):
             give_back("C7", f"câu chào chưa gọi đúng tên người nhận ({first})")
         since = [i for i in outbound if not last or i["created_at"] > last["created_at"]]
