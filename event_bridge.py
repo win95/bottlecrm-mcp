@@ -898,9 +898,14 @@ def case_file(store: Store, view: dict[str, Any]) -> rules.CaseFile:
             ready_mail(store, view)
         except Refused as exc:
             cannot = str(exc)
+    tasks = list(_rows("/api/tasks/", "tasks", "tasks_count", lead=lead_id))
+    for task in tasks:  # the list leaves the text out
+        if task["title"].strip().upper().startswith("[RESEARCH]"):
+            full = server._get(f"/api/tasks/{task['id']}/")
+            task["description"] = (full.get("task_obj") or full).get("description") or ""
     return rules.CaseFile(
         view=view, lead=lead, history=server._lead_interactions(lead_id), client=client, other_names=names,
-        tasks=list(_rows("/api/tasks/", "tasks", "tasks_count", lead=lead_id)), requests=approvals(),
+        tasks=tasks, requests=approvals(),
         mails={m["key"]: m for m in store._all("SELECT * FROM mail_in WHERE lead=?", lead_id)},
         bots=BOT_EMAILS | {BOT_EMAIL}, approver=STRATEGY_EMAIL, cannot_send=cannot, cold_first=AUTO_COLD,
         approved_today={t: sum(v["type"] == t for v in good) for t in (rules.STEP, rules.ANSWER)},

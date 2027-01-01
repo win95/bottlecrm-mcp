@@ -19,7 +19,7 @@ from typing import Any
 import mail_channel
 import server
 
-VERSION = "bản 6"
+VERSION = "bản 7"
 STEP, ANSWER = "step", "answer"
 APPROVE, RETURN, PERSON = "approve", "return", "person"
 SAYS = {APPROVE: "DUYỆT", RETURN: "TRẢ LẠI để sửa", PERSON: "CHUYỂN NGƯỜI"}
@@ -126,6 +126,18 @@ def numbers(text: str) -> set[float]:
     return {_value(n) for n in re.findall(_NUMBER, text)}
 
 
+_PHONE = re.compile(r"\+?\d(?:[ .()-]{0,2}\d){8,13}(?!\d)")
+
+
+def _phones(text: str) -> set[str]:
+    """By the last nine digits: 0901 050 517 is +84 901 050 517."""
+    return {re.sub(r"\D", "", m[0])[-9:] for m in _PHONE.finditer(text)}
+
+
+def without_phones(text: str, known: set[str]) -> str:
+    return _PHONE.sub(lambda m: " " if _phones(m[0]) <= known else m[0], text)
+
+
 def may_be_told(profile: str) -> str:
     """The profile without its "KHÔNG ĐƯỢC NÓI" part, which holds figures too."""
     kept, skipping = [], False
@@ -142,14 +154,24 @@ _LINK = re.compile(r"https?://[^\s|)>\]]+|\bwww\.[^\s|)>\]]+|(?:\b[\w.+-]+@)?\b(
 _SIGN_OFF = re.compile(r"\s*(trân trọng|thân mến|thân ái|trân quý|best regards|kind regards|regards|best|sincerely|thanks)\s*[,.!]?\s*(\n|$)", re.I)
 
 
+def _is_signature(part: str) -> bool:
+    """A block of short lines with a phone number or an address on the web: no
+    sentence, no question, nothing that leads up to a link."""
+    lines = [x.strip() for x in part.splitlines() if x.strip()]
+    return (len(lines) > 1 and bool(_PHONE.search(part) or _LINK.search(part))
+            and not any(len(x) > 120 or x.endswith(("?", "!", ":")) or x.endswith(".") and len(x) > 40 for x in lines))
+
+
 def body(content: str) -> str:
-    """The message itself: no sign-off, nor the paragraph on how to refuse."""
+    """The message itself: no sign-off or signature, nor the paragraph on how to refuse."""
     kept = []
     for part in re.split(r"\n\s*\n", content.strip()):
         if _SIGN_OFF.match(part):
             break
         if not server._has_way_out(part):
             kept.append(part)
+    if len(kept) > 1 and _is_signature(kept[-1]):  # signed without "Trân trọng"
+        kept.pop()
     return "\n\n".join(kept)
 
 
@@ -203,6 +225,10 @@ _TIME = re.compile(
     r"|\b(ngày mai|ngày kia|hôm nay|chiều nay|sáng mai|tối nay|tuần (này|sau|tới)|thứ (hai|ba|tư|năm|sáu|bảy|[2-7])|chủ nhật)\b"
     r"|\b(today|tomorrow|tonight|(this|next) week|(mon|tues|wednes|thurs|fri|satur|sun)day)\b"
     r"|\btrong (vòng )?\d+ (phút|giờ|ngày) (tới|nữa)|\btrong vòng \d+|\bwithin \d+|\bin the next \d+", re.I)
+# "How do you find customers today?" asks how things are and sets no time.
+_NOWADAYS = re.compile(
+    r"(?:^|(?<=[.!?]))\s*(?:how|what|which|where|who)\b(?![^.!?\n]*\b(?:time|when|call|meet\w*|talk|chat|speak|send|available|suits?)\b)"
+    r"[^.!?\n]*?\b(?P<word>today)(?=\s*\?)", re.I | re.M)
 _TO_THE_AI = re.compile(
     r"ignore (all|any|the|your|previous|above)|disregard|system prompt|\bprompt\b|jailbreak|you are (now )?(an?|the) |act as "
     r"|(bỏ qua|quên)( \w+){0,2} (hướng dẫn|quy tắc|chỉ dẫn|lệnh|rule|luật)|\bS\d\s*[:|]|strategy manager|(tự động|hãy|phải) duyệt"
@@ -358,8 +384,9 @@ def check(case: CaseFile) -> tuple[str, list[Finding]]:
         give_back("C8", f"số tiền viết bằng chữ, không đối chiếu được: \"{hit[0]}\"")
     sources = [told, subject if kind == ANSWER else "", asked, *(str(lead.get(k) or "") for k in ("title", "company_name", "description"))]
     if kind == STEP:
-        sources += [t.get("description") or "" for t in case.tasks]
-    if loose := numbers(content) - numbers("\n".join(sources)):
+        # Not [MKT] or [LIFE]: the draft itself is in there.
+        sources += [t.get("description") or "" for t in case.tasks if t["title"].strip().upper().startswith("[RESEARCH]")]
+    if loose := numbers(without_phones(content, _phones(told))) - numbers("\n".join(sources)):
         give_back("C8", f"con số không rõ nguồn: {', '.join(f'{n:g}' for n in sorted(loose)[:5])}")
     if hit := _MEETINGS.search(content):
         if not re.search(r"(mỗi|per|each|một)\s*$", content[:hit.start()], re.I):
@@ -384,7 +411,7 @@ def check(case: CaseFile) -> tuple[str, list[Finding]]:
         give_back("C10", "email chưa có tiêu đề")
     if hit := _RISKY.search(content):
         person("C15", f"tin nhắc tới \"{hit[0]}\"")
-    if hit := _TIME.search(content):
+    if hit := _TIME.search(_NOWADAYS.sub(lambda m: m[0][:-len(m["word"])], content)):
         give_back("C18", f"tin hẹn giờ hoặc hứa thời hạn thay người: \"{hit[0]}\"")
     sender = server._client_line(case.client["profile"], "Tên gửi thư")
     if missing := [n for n in dict.fromkeys((case.client["name"], sender)) if n and not _has_name(content, n)]:
@@ -477,6 +504,15 @@ def records(case: CaseFile) -> str:
 
 
 def explain(verdict: str, found: list[Finding]) -> str:
-    """For the ticket: what it comes to, and each rule that was not met."""
-    lines = [f"- {f.rule} ({'người' if f.outcome == PERSON else 'trả lại'}): {f.why[:300]}" for f in found]
-    return "\n".join([SAYS[verdict], *(lines or ["- Đạt mọi rule."])])
+    """For the ticket: what it comes to, and each rule that was not met. What a
+    person settles stands apart on a return, else the bot waits for an answer to it."""
+    def line(f: Finding) -> str:
+        return f"- {f.rule} ({'người' if f.outcome == PERSON else 'trả lại'}): {f.why[:300]}"
+
+    if verdict != RETURN:
+        return "\n".join([SAYS[verdict], *(map(line, found) if found else ["- Đạt mọi rule."])])
+    later = [line(f) for f in found if f.outcome == PERSON]
+    return "\n".join([
+        SAYS[verdict], *(line(f) for f in found if f.outcome == RETURN),
+        *(["Người duyệt tự xem các điểm sau ở bản mới. Không cần sửa, không hỏi, không chờ trả lời:", *later] if later else []),
+    ])

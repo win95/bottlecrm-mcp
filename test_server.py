@@ -3,6 +3,7 @@ import ast
 import asyncio
 import json
 import pathlib
+import unicodedata
 import unittest
 from unittest import mock
 
@@ -127,6 +128,17 @@ class Clients(unittest.TestCase):
     def test_lines_of_a_profile(self):
         self.assertEqual(server._client_line(self.KB[1]["description"], "Tên gửi thư"), "Minh")
         self.assertEqual(server._client_line("Tên gửi thư:\nĐịa chỉ bưu chính: X", "Tên gửi thư"), "")
+
+    def test_bots_do_not_read_contracts(self):
+        deal = {"id": "c", "title": " [Hợp đồng] Công ty B", "description": "Phí: 1.500.000"}
+        deal2 = {**deal, "title": unicodedata.normalize("NFD", "[HỢP ĐỒNG] Công ty B")}
+        for row in (deal, deal2):
+            with mock.patch.object(server, "_get", lambda path, params=None: {"count": 2, "results": [self.KB[0], row]} if path.endswith("solutions/") else row):
+                self.assertEqual([r["id"] for r in server.crm_list_kb("HỢP ĐỒNG")["results"]], ["1"])
+                with self.assertRaisesRegex(ValueError, "Refused"):
+                    server.crm_get_kb("c")
+        with mock.patch.object(server, "_get", lambda path, params=None: self.KB[0]):
+            self.assertEqual(server.crm_get_kb("1"), self.KB[0])
 
     def test_only_a_person_changes_the_client_or_writes_a_profile(self):
         with self.assertRaises(ValueError):

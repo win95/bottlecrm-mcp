@@ -101,6 +101,43 @@ class Layer1(unittest.TestCase):
         self.verdict(step(lead={**abroad, "country": "VN"}), rules.APPROVE)
         self.verdict(step(lead={**abroad, "marketing_consent": ""}), rules.RETURN, "C0", "C17")  # mended before a person sees it
 
+    def test_a_signature_is_no_part_of_the_message(self):
+        told = PROFILE.replace("0988 716 092", "0901 050 517")
+        text = ("Hi Minh Phat team,\n\nWe saw that you run 12 venues. Guest Wi-Fi often costs money and brings nothing back. " + "We sell it. " * 32
+                + "\n\nHow many of your venues offer free Wi-Fi for guests today?\n\nIf you'd rather not hear from me, just reply 'stop'.")
+        sign = "\n\nSell AI Team\nLevel 21, VCCI Tower, Hanoi, Vietnam\nTel: +84 901 050 517\nhttps://sell-ai.store"
+        c = step(lead={**step().lead, "country": "MY", "first_name": "Minh Phat team"}, client={"name": "Sell AI", "profile": told},
+                 tasks=[{**t, "description": "12 venues"} if "RESEARCH" in t["title"] else t for t in step().tasks])
+        def sent(content):
+            return replace(c, view={**c.view, "content": content})
+        self.assertGreater(len(text + sign), 600)
+        self.assertEqual(rules.body(text + sign), rules.body(text))
+        self.assertNotIn("C8", {f.rule for f in rules.check(sent(text + sign.replace("Level 21", "Tower")))[1]})
+        self.assertIn("C8", {f.rule for f in rules.check(sent(text + sign.replace("517", "518")))[1]})  # not our number
+        for more in ("\n\nXem thêm:\nhttps://sell-ai.store", "\n\nAnh xem trang này nhé?\nhttps://sell-ai.store",
+                     "\n\nBên em có ba gói khác nhau cho anh chọn lựa.\nhttps://sell-ai.store"):
+            self.assertGreater(len(rules.body(HELLO.split("\n\nNếu")[0] + more)), len(rules.body(HELLO)))
+
+    def test_a_figure_needs_a_source_other_than_the_draft(self):
+        drafted = [{**t, "description": "" if "RESEARCH" in t["title"] else "Có 12 chi nhánh"} for t in step().tasks]
+        self.verdict(step(tasks=drafted), rules.RETURN, "C8")
+
+    def test_today_as_nowadays(self):
+        def timed(text):
+            return bool(rules._TIME.search(rules._NOWADAYS.sub(lambda m: m[0][:-5], text)))
+        for text in ("How many of your locations offer free guest Wi-Fi for guests today?", "Good news. How do you find customers today?"):
+            self.assertFalse(timed(text), text)
+        for text in ("Are you free today?", "What time suits you today?", "Which number can we call today?", "We will send it today.",
+                     "How do you find customers on Monday, and today?", "Can we talk today?", "How do you do it today? We call you today."):
+            self.assertTrue(timed(text), text)
+
+    def test_a_return_does_not_ask_the_bot_for_what_a_person_settles(self):
+        found = [rules.Finding("C0", rules.PERSON, "chưa có căn cứ"), rules.Finding("C10", rules.RETURN, "dài")]
+        mend, later = rules.explain(rules.RETURN, found).split("Không cần sửa")
+        self.assertTrue("C10" in mend and "C0 " not in mend and "C0 " in later)
+        self.assertNotIn("Không cần sửa", rules.explain(rules.RETURN, found[1:]))
+        self.assertIn("C0 (người)", rules.explain(rules.PERSON, found[:1]))
+
     def test_the_answer_must_be_to_this_mail(self):
         for c, *names in (
             (case(history=[inbound(), outbound("2026-12-31T11:00:00Z")]), "C3"),  # already answered

@@ -588,6 +588,11 @@ _CONTRACT_ARTICLE = "[HỢP ĐỒNG]"  # what a client pays us; read by service_
 _HOUSE = os.environ.get("BOTTLECRM_HOUSE_CLIENT", "Sell AI")
 
 
+def _is_contract(article: Any) -> bool:
+    title = article.get("title") if isinstance(article, dict) else ""
+    return unicodedata.normalize("NFC", str(title or "")).strip().upper().startswith(_CONTRACT_ARTICLE)
+
+
 def _clients() -> dict[str, dict[str, str]]:
     """The profiles by name, spelling and case aside."""
     found: dict[str, dict[str, str]] = {}
@@ -1815,13 +1820,19 @@ def crm_list_kb(search: str = "", limit: int = 20) -> Any:
     """List Knowledge base articles (BottleCRM Solutions, GET /api/cases/solutions/).
     Optional search in title and description. Use crm_get_kb(article_id) for one article.
     """
-    return _get("/api/cases/solutions/", {"search": search, "limit": _cap(limit)})
+    answer = _get("/api/cases/solutions/", {"search": search, "limit": _cap(limit)})
+    if isinstance(answer, dict) and isinstance(answer.get("results"), list):
+        answer = {**answer, "results": [r for r in answer["results"] if not _is_contract(r)]}
+    return answer
 
 
 @tool()
 def crm_get_kb(article_id: str) -> Any:
     """Get one Knowledge base article by id (full description/body)."""
-    return _get(f"/api/cases/solutions/{article_id}/")
+    article = _get(f"/api/cases/solutions/{article_id}/")
+    if _is_contract(article):
+        raise ValueError("Refused: this is a contract with a client's fees, which only people read. Go on without it; ask a person if you need to.")
+    return article
 
 
 @tool()
@@ -1841,7 +1852,7 @@ def crm_create_kb(
         raise ValueError("title is required")
     if title.strip().upper().startswith(_CLIENT_ARTICLE):
         raise ValueError("Refused: a person writes the client profiles. Put a draft in a [HUMAN] task instead.")
-    if title.strip().upper().startswith(_CONTRACT_ARTICLE):
+    if _is_contract({"title": title}):
         raise ValueError("Refused: a person writes the contracts. Put a draft in a [HUMAN] task instead.")
     if dedupe:
         for row in _kb_rows(_get("/api/cases/solutions/", {"search": title.strip(), "limit": 50})):
