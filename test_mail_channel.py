@@ -136,6 +136,14 @@ class Reading(unittest.TestCase):
         for no in ("Gửi thêm email báo giá nhé", "Tôi không nhận được email báo giá", "Sao không gửi thư báo giá cho tôi", "Bên tôi quan tâm", "liên hệ tôi thứ 3",
                    "We can stop by your office", "Stop by on Monday?", "Pass this to Ann please", "No thanks needed, call me", "Don't hesitate to call", "Please email me the details", "Dừng ở mức 5 người dùng nhé"):
             self.assertFalse(mc.opted_out(no), no)
+
+    def test_opt_out_in_japanese_and_malay(self):
+        for yes in ("配信停止をお願いします。", "今後メールを送らないでください。", "営業メールはお断りしております。", "配信不要です",
+                    "Tolong jangan hantar e-mel lagi.", "Kami tidak berminat, terima kasih.", "Berhenti"):
+            self.assertTrue(mc.opted_out(yes), yes)
+        for no in ("ご連絡ありがとうございます。料金を教えてください。", "資料をメールで送ってください。",
+                   "Boleh hantar sebut harga?", "Kami berminat. Sila hubungi saya."):
+            self.assertFalse(mc.opted_out(no), no)
         self.assertEqual(mc.unfinished("Chào", "Em là [Tên người gửi]"), "[Tên người gửi]")
         self.assertIsNone(mc.unfinished("[QC] Chào", "Xem [bảng giá](https://a.vn)"))
 
@@ -161,6 +169,7 @@ class Reading(unittest.TestCase):
         self.assertEqual(mc.zones("US", "ny"), mc.zones("us", " New York "))
         self.assertEqual((mc.zones("US", "TX"), len(mc.zones("US", "?")), len(mc.zones("US", None))), (("America/Chicago",), 4, 4))
         self.assertEqual((mc.zones(None, "CA"), mc.zones("DE", None), mc.zones("VN", None)), ((), (), ("Asia/Ho_Chi_Minh",)))
+        self.assertEqual((mc.zones("my", None), mc.zones("JP", None)), (("Asia/Kuala_Lumpur",), ("Asia/Tokyo",)))
         self.assertEqual(len({n for n in mc._STATE_ZONE}), 102)  # 50 states and DC, code and name
         for where in mc.ZONES.values():
             mc.next_open(where, WORKDAY)

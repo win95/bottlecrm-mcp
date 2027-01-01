@@ -301,10 +301,20 @@ _OPT_OUT = re.compile(
 _STOP_WORD = re.compile(r"\W*(please )?(stop|unsubscribe|remove|pass|no,? thanks|no,? thank you|dừng|ngừng)( (lại|please|nhé|giúp( \w+)?))?[ .!]*(\n|$)", re.IGNORECASE)
 
 
+# Japanese and Malay, for customers abroad. Japanese has no spaces between words,
+# so \b does not work there.
+_OPT_OUT_ABROAD = re.compile(
+    r"(配信|送信|メール|連絡)(を|は|の)?(停止|中止|解除|不要|拒否)|受信拒否|購読解除|お断り|送らないで|送信しないで|連絡しないで"
+    r"|\b(jangan|tak payah|tidak perlu|berhenti|hentikan)( lagi)? (meng)?(hantar|hubungi|e-?mel|emel)"
+    r"|\b(tidak|tak) (berminat|mahu (terima|menerima))|\A\W*berhenti\W*(\n|\Z)",
+    re.IGNORECASE,
+)
+
+
 def opted_out(text: str) -> bool:
     """A clear "do not write to me". The words are ones a customer uses to end
     contact; a wrong match only means that a person sends the next mail."""
-    return bool(_OPT_OUT.search(text) or _STOP_WORD.match(text))
+    return bool(_OPT_OUT.search(text) or _STOP_WORD.match(text) or _OPT_OUT_ABROAD.search(unicodedata.normalize("NFKC", text)))
 
 
 def unread_after(cfg: Config, validity: str | None, last: int) -> tuple[str, int, list[tuple[int, bytes]]]:
@@ -342,6 +352,7 @@ ZONES: dict[str, tuple[str, ...]] = {
     "VN": ("Asia/Ho_Chi_Minh",), "US": (_ET, _CT, _MT, _PT), "SG": ("Asia/Singapore",), "GB": ("Europe/London",),
     "CA": ("America/Toronto", "America/Winnipeg", "America/Edmonton", "America/Vancouver"),
     "AU": ("Australia/Sydney", "Australia/Brisbane", "Australia/Perth"), "JP": ("Asia/Tokyo",),
+    "MY": ("Asia/Kuala_Lumpur",),
 }
 # States by the zone most of their people live in.
 _STATES = {
