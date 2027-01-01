@@ -738,6 +738,13 @@ def _person(name: str, text: str, due: date) -> None:
         server.crm_create_task(name, text, due_date=due.isoformat())
 
 
+def _no_amounts(text: str) -> str:
+    """Bots can read a task, and what a client pays us is none of their business."""
+    return "\n".join(
+        "- Một điểm về phí: xem trong email hoặc bài hợp đồng" if re.search(r"phí", line, re.I) and re.search(r"\d", line) else line
+        for line in text.splitlines())
+
+
 def _bullets(lines: list[str]) -> str:
     return "\n".join(f"- {x}" for x in lines)
 
@@ -757,7 +764,7 @@ def handle(store: Any, data: dict[str, Any], tell: Callable[[str, str, str], Non
                 f"{c.client} đủ điều kiện chạy gói {c.plan}, từ {c.start:%d/%m/%Y} đến hết {c.end:%d/%m/%Y}.")
         text = head + (f"\n\nCần biết:\n{_bullets(notes)}" if notes else "")
         if problems:
-            _person(f"[HUMAN] Bổ sung để chạy — {c.client} ({today:%d/%m})", text, today)
+            _person(f"[HUMAN] Bổ sung để chạy — {c.client} ({today:%d/%m})", _no_amounts(text), today)
         tell(f"service:{_key(c)}:ready:{hashlib.sha256(text.encode()).hexdigest()[:12]}", f"Hợp đồng {c.client}: {'còn thiếu' if problems else 'đủ điều kiện'}", text)
         return f"{len(problems)} problems, {len(notes)} notes"
     if c.problems:

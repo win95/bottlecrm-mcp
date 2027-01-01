@@ -153,6 +153,15 @@ class Service(unittest.TestCase):
         notes = so.check(contract(**{"Ngôn ngữ": "Tiếng Nhật", "Thị trường": "Nhật Bản", "Phí mỗi cuộc hẹn": "900.000"}))[1]
         self.assertEqual([any(w in n for n in notes) for w in ("Tiếng Nhật", "Nhật Bản", "900.000")], [True] * 3)
 
+    def test_no_fee_reaches_a_task(self):
+        self.articles[0]["description"] = self.articles[0]["description"].replace("Lead mới mỗi tuần: 10", "Lead mới mỗi tuần: 99")
+        with mock.patch.object(so, "check", lambda c: (["Lead mới mỗi tuần: phải là số từ 0 đến 20", "phí duy trì 7.000.000 quá thấp"], ["PHÍ 9 triệu"])):
+            self.do(date(2027, 1, 11), step="ready")
+        task, mail = self.tasks[0][1], self.mails[0][2]
+        self.assertIn("từ 0 đến 20", task)
+        self.assertEqual([x in task for x in ("7.000.000", "9 triệu")], [False, False])
+        self.assertEqual([x in mail for x in ("7.000.000", "9 triệu")], [True, True])
+
     def test_two_reviews_in_a_contract(self):
         c = so.contracts()[0]
         found = {}
