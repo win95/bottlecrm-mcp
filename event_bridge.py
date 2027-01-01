@@ -668,7 +668,7 @@ def morning_report(store: Store, now: datetime) -> str:
         (stuck, f"Hỏi lại khách hoặc đóng {len(stuck)} deal đứng yên lâu: {some([d['name'] for d in stuck])}"),
         (later, f"Còn {len(later)} việc chưa tới hạn hoặc chưa có hạn: {some(later)}"),
         (grades["unset"], f"Điền ô Khách thuê cho {grades['unset']} lead; để trống thì bot không làm"),
-        (grades["thin"], f"Bổ sung website hoặc cách liên hệ cho {grades['thin']} lead"),
+        (grades["thin"], f"Bổ sung website hoặc cách liên hệ, hoặc đổi rating COLD, cho {grades['thin']} lead; để vậy thì bot không làm"),
     ) if found]
     lines = [f"Báo cáo sáng {now:%d/%m/%Y}", "", "VIỆC CẦN LÀM HÔM NAY"]
     lines += [f"{n}. {text}" for n, text in enumerate(todo[:3], 1)] or ["Không có việc nào chờ người."]
