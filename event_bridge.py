@@ -220,6 +220,11 @@ ACK_EN = (
     "This is an automatic confirmation. If you'd rather not hear from us, just reply \"stop\".\n\n"
     "Best regards,\n{sender}"
 )
+# Decree 91/2020, article 20: a refusal is confirmed at once, one time, without advertising.
+GOODBYE = (
+    "Chào anh/chị,\n\n{company} đã nhận được yêu cầu không nhận email của anh/chị lúc {at} và đã ngừng gửi từ thời điểm đó.\n\n"
+    "Đây là thư xác nhận tự động, chỉ gửi một lần. Anh/chị không cần trả lời.\n\nTrân trọng,\n{sender}"
+)
 PROMPTS = {
     "mail": (
         "[EVENT từ CRM] Khách vừa gửi email: interaction_id={interaction_id}, lead_id={lead_id}. "
@@ -501,6 +506,15 @@ class Store:
     def notices_today(self) -> int:
         return self._all(
             "SELECT count(*) AS n FROM event WHERE seen>? AND action='notice'", time.time() - 86400)[0]["n"]
+
+    def mail_week(self) -> tuple[int, int, int]:
+        """Of the last 7 days: approved mails to customers, those that came back, customers who asked to stop."""
+        since = time.time() - 7 * 86400
+        return tuple(self._all(sql, since)[0]["n"] for sql in (
+            "SELECT count(*) AS n FROM mail_out WHERE at>? AND key LIKE 'approval:%' AND state='sent'",
+            "SELECT count(DISTINCT result) AS n FROM mail_in WHERE at>? AND result LIKE 'bounce of approval:%'",  # any case
+            "SELECT count(DISTINCT sender) AS n FROM mail_in WHERE at>? AND result LIKE 'customer mail%asked for no more mail'",
+        ))
 
     def stop_mail(self, address: str) -> None:
         self._run("INSERT OR IGNORE INTO mail_stop VALUES (?,?)", address, time.time())
@@ -813,6 +827,10 @@ def morning_report(store: Store, now: datetime) -> str:
     for name, rows in sorted(clients.items()):
         lines.append(f"- {name}: {len(rows)} lead ({sum(recent(x['created_at']) for x in rows)} mới), "
                      f"đã gửi thư cho {sum(x['id'] in sent for x in rows)} ({sum(recent(sent.get(x['id'])) for x in rows)} mới)")
+    mails, back, stops = store.mail_week()
+    if mails or back or stops:
+        lines.append(f"- Email 7 ngày qua: {mails} thư gửi khách, {back} bị trả lại, {stops} khách xin dừng"
+                     + (". Trả lại từ 3% trở lên: nên tạm dừng gửi thư lạnh" if back >= 2 and back >= 0.03 * mails else ""))
     lines.append(f"- Deal đang mở: {len(deals)}")
     goals = [g for g in server.crm_list_goals().get("goals") or [] if real(g.get("name"))]
     lines += [f"- Mục tiêu {g.get('name')}: {g.get('progress_percent')}%" for g in goals[:5]] or ["- Chưa đặt mục tiêu (Goals)"]
@@ -986,7 +1004,7 @@ def is_stale(event: dict[str, Any], data: dict[str, Any]) -> bool:
 
 
 def handle_direct(store: Store, event: dict[str, Any], data: dict[str, Any]) -> str:
-    if event["action"] in ("ack", "answer", "notice"):
+    if event["action"] in ("ack", "answer", "notice", "goodbye"):
         return send_plain(store, event, data)
     if event["action"] == "morning":
         now = datetime.now(TZ)
@@ -1458,14 +1476,15 @@ def send_approved(store: Store, view: dict[str, Any]) -> str:
 
 
 def send_plain(store: Store, event: dict[str, Any], data: dict[str, Any]) -> str:
-    """The answer to an order, or the fixed acknowledgement to a customer."""
+    """The answer to an order, or a fixed text to a customer: "we received your mail",
+    or "we stopped writing", the one mail that goes to an address on the stop list."""
     ack = event["action"] == "ack"
     if ack and store.is_stopped(data["to"]):
         return "not sent: the customer asked for no more mail"
     try:
         deliver(
             store, event["key"], data["to"], data["subject"], data["text"], reply_to=data["reply_to"],
-            customer=ack, lead=data.get("lead_id"), automatic=True,
+            customer=event["action"] in ("ack", "goodbye"), lead=data.get("lead_id"), automatic=True,
         )
     except Refused as exc:
         return f"not sent: {exc}"
@@ -1558,8 +1577,13 @@ def take_bounce(store: Store, to: str, status: str) -> str:
     why = {"5.1": "địa chỉ không tồn tại hoặc không nhận thư", "5.2": "hộp thư đầy hoặc bị khóa",
            "5.7": "máy chủ người nhận từ chối, thường do SPF/DKIM/DMARC của tên miền gửi"}.get(status[:3], "không rõ lý do")
     why = f"{why}{f' (mã {status})' if status else ''}"
+    dead = bool(mail["customer"]) and status.startswith("5.1.")
+    if dead:  # writing there again only harms the name of our domain
+        store.stop_mail(to)
     if mail["ticket"]:
-        report({"ticket_id": mail["ticket"]}, f"Email gửi tới {to} bị trả lại: {why}. Chưa tính là khách đã nhận.")
+        report({"ticket_id": mail["ticket"]}, f"Email gửi tới {to} bị trả lại: {why}. Chưa tính là khách đã nhận."
+               + (f" Hệ thống không gửi tới địa chỉ này nữa. Tìm địa chỉ khác rồi sửa trên lead; nếu địa chỉ này đúng, "
+                  f"mở lại bằng lệnh `event_bridge.py allow {to}`." if dead else ""))
     elif not mail["customer"] and time.time() - float(store.meta(f"bounce:{to}") or 0) > 86400:
         # A mail about it would bounce as well, so it goes into the CRM, once a day.
         server.crm_create_task(
@@ -1604,6 +1628,8 @@ def take_customer_mail(store: Store, cfg: mail_channel.Config, key: str, mail: m
         store.stop_mail(mail.sender)
         # On the lead too: there people see it, and it holds for every channel.
         server.crm_stop_contact(lead, f"Email từ {mail.sender}: {words[:200]}")
+        if mail.verified:
+            confirm_stop(store, cfg, mail, lead, words)
     if (stopped or rules.objects(words)) and store.auto_sent_to(lead):
         trip(store, f"khách {mail.sender} phản đối hoặc xin dừng sau thư đã duyệt tự động")
     interaction = logged["interaction_id"]
@@ -1625,6 +1651,24 @@ def take_customer_mail(store: Store, cfg: mail_channel.Config, key: str, mail: m
     result = f"customer mail on lead {lead}" + (", asked for no more mail" if stopped else "")
     store.mail_seen(key, mail, result, lead, new_lead)
     return result
+
+
+def confirm_stop(store: Store, cfg: mail_channel.Config, mail: mail_channel.Mail, lead: str, words: str) -> None:
+    """Tell a customer in Vietnam, once, that their refusal was received. Other countries
+    do not ask for it, and there no mail at all is the better answer to "stop"."""
+    country = str(server._get(f"/api/leads/{lead}/")["lead_obj"].get("country") or "").strip().upper()
+    if country != "VN" and (country or mail_channel.language(words) != "vi"):
+        return
+    try:
+        us = speak_for(cfg, lead)
+    except Refused as exc:  # better no note than one in the wrong company's name
+        log.warning("no confirmation of the refusal for lead %s: %s", lead, exc)
+        return
+    name = us.company or us.name or "Chúng tôi"
+    store.add(_event(
+        f"goodbye:{mail.sender}", "goodbye", None, to=mail.sender, subject=re_subject(mail.subject), reply_to=mail.message_id,
+        lead_id=lead, text=GOODBYE.format(company=name, sender=us.name or name, at=f"{datetime.now(TZ):%H:%M ngày %d/%m/%Y}"),
+    ))
 
 
 def ack_text(cfg: mail_channel.Config, words: str) -> str:
@@ -1650,11 +1694,11 @@ def take_mail(store: Store, cfg: mail_channel.Config, key: str, mail: mail_chann
     if mail.sender and mail.sender != cfg.address and not staff and asks_to_stop(mail):
         store.stop_mail(mail.sender)  # whatever else this mail is taken for
     if not mail.sender or mail.sender == cfg.address or mail.automatic:
-        if ours and ours["ticket"] and mail.sender.startswith(("mailer-daemon@", "postmaster@")):
+        if mail.bounced:  # says to whom and why
+            result = take_bounce(store, *mail.bounced)
+        elif ours and ours["ticket"] and mail.sender.startswith(("mailer-daemon@", "postmaster@")):
             report({"ticket_id": ours["ticket"]}, f"Email gửi tới {ours['recipient']} bị trả lại. Kiểm tra địa chỉ, chưa tính là khách đã nhận.")
             result = f"bounce of {ours['key']}"
-        elif mail.bounced:
-            result = take_bounce(store, *mail.bounced)
         else:
             result = "automatic mail, ignored"
     elif staff and not mail.verified:

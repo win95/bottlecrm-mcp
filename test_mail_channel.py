@@ -137,6 +137,15 @@ class Reading(unittest.TestCase):
                    "We can stop by your office", "Stop by on Monday?", "Pass this to Ann please", "No thanks needed, call me", "Don't hesitate to call", "Please email me the details", "Dừng ở mức 5 người dùng nhé"):
             self.assertFalse(mc.opted_out(no), no)
 
+    def test_no_interest_in_vietnamese(self):
+        for yes in ("Bên em không quan tâm.", "Cảm ơn em, bên chị không quan tâm nhé", "Không có nhu cầu", "Chào em,\nCông ty anh không có nhu cầu.\nThanks",
+                    "Anh không quan tâm đến dịch vụ này đâu em", "Bên mình không còn nhu cầu nữa, cảm ơn."):
+            self.assertTrue(mc.opted_out(yes), yes)
+        for no in ("Hiện bên chị chưa có nhu cầu", "Hiện tại bên em\nkhông có nhu cầu", "Lúc này anh không quan tâm, để sau nhé", "Quý này không có nhu cầu",
+                   "Anh không quan tâm giá, quan trọng là chất lượng", "Sao em nghĩ anh không quan tâm?", "Không phải là không quan tâm",
+                   "Nếu bên em không quan tâm thì sao", "Bên chị không có nhu cầu, nhưng bạn chị cần", "Chị quan tâm, gửi báo giá nhé"):
+            self.assertFalse(mc.opted_out(no), no)
+
     def test_opt_out_in_japanese_and_malay(self):
         for yes in ("配信停止をお願いします。", "今後メールを送らないでください。", "営業メールはお断りしております。", "配信不要です",
                     "Tolong jangan hantar e-mel lagi.", "Kami tidak berminat, terima kasih.", "Berhenti"):
@@ -604,13 +613,13 @@ class Flow(unittest.TestCase):
         self.cfg = mc.Config("live", BOX, "pw", "", "Công ty A", frozenset({BOSS}), 20, POSTAL, notify=(BOX,))
         self.take(1, sender=CUSTOMER, subject="dừng", text="dừng")
         eb.run_direct(self.store)
-        self.assertEqual([m["To"] for m in self.sent], [BOX])
+        self.assertEqual([m["To"] for m in self.sent], [CUSTOMER, BOX])  # the confirmation, then the notice
         # it comes back in: ignored, and what it quotes is not our own wish
         before = len(self.store.recent(50))
-        for n, subject in ((2, self.sent[0]["Subject"]), (3, "dừng")):
+        for n, subject in ((2, self.sent[1]["Subject"]), (3, "dừng")):
             self.take(n, sender=BOX, subject=subject, text="dừng", mid=f"<own{n}@x>")
         eb.run_direct(self.store)
-        self.assertEqual((len(self.sent), len(self.store.recent(50))), (1, before))
+        self.assertEqual((len(self.sent), len(self.store.recent(50))), (2, before))
         self.assertFalse(self.store.is_stopped(BOX))
         with self.assertRaises(mc.Refused):  # anything but a notice
             mc.check(self.cfg, BOX, "x")
@@ -678,11 +687,41 @@ class Flow(unittest.TestCase):
     def test_opt_out_stops_mail(self):
         self.take(sender=CUSTOMER, text="Đừng gửi email nữa")
         eb.run_direct(self.store)
-        self.assertEqual(self.sent, [])
+        self.assertEqual([m["To"] for m in self.sent], [CUSTOMER])  # the confirmation that Vietnam asks for
+        self.assertIn("lúc 10:00 ngày 05/01/2027 và đã ngừng gửi", self.sent[0].get_content())
+        self.assertEqual(self.sent[0]["Auto-Submitted"], "auto-replied")
+        self.take(2, sender=CUSTOMER, subject="unsubscribe", text="", mid="<m2@x>")
+        self.approve()
+        eb.run_direct(self.store)
+        self.assertEqual(len(self.sent), 1)  # once, and nothing else reaches them
         self.assertTrue(self.store.is_stopped(CUSTOMER))
         self.assertEqual(self.stopped[0][0], LEAD)
         self.assertIn("Đừng gửi", self.stopped[0][1])
         self.assertEqual(self.store.next_turn()["action"], "mail")  # the bot still ends the [LIFE] chain
+
+    def test_who_gets_no_confirmation_of_a_refusal(self):
+        for n, (country, text, more, sent) in enumerate((
+            ("MY", "Đừng gửi email nữa", {}, 0), ("US", "stop", {}, 0), ("", "stop", {}, 0), ("", "Đừng gửi email cho tôi nữa", {}, 1),
+        ), 1):
+            self.lead["country"], sender = country, f"k{n}@khach{n}.vn"
+            before = len(self.sent)
+            self.take(n, sender=sender, text=text, mid=f"<g{n}@x>", **more)
+            eb.run_direct(self.store)
+            self.assertEqual((len(self.sent) - before, self.store.is_stopped(sender)), (sent, True), (country, text))
+        self.lead["country"] = "VN"
+        before = len(self.sent)
+        with mock.patch.object(self.store, "last_mail_from", lambda _s: {"lead": LEAD, "at": 0}):  # known, but not verified this time
+            self.take(9, sender="x@khach9.vn", text="Dừng", auth="x", mid="<g9@x>")
+        eb.run_direct(self.store)
+        self.assertEqual((len(self.sent), self.store.is_stopped("x@khach9.vn")), (before, True))
+
+    def test_dead_address_is_not_written_to_again(self):
+        self.approve()
+        for n, (status, stopped) in enumerate((("5.2.2", False), ("5.7.26", False), ("", False), ("5.1.1", True)), 1):
+            eb.take_mail(self.store, self.cfg, f"1-{n}", mc.parse(returned(to=CUSTOMER, status=status)))
+            self.assertEqual(self.store.is_stopped(CUSTOMER), stopped, status)
+            self.assertEqual("không gửi tới địa chỉ này nữa" in self.notes[-1], stopped, status)
+        self.assertEqual(self.store.mail_week(), (1, 4, 0))
 
     def test_unsubscribe_button(self):
         self.take(sender=CUSTOMER, subject="unsubscribe", text="")

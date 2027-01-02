@@ -101,6 +101,11 @@ class Layer1(unittest.TestCase):
         self.verdict(step(lead={**abroad, "country": "VN"}), rules.APPROVE)
         self.verdict(step(lead={**abroad, "marketing_consent": ""}), rules.RETURN, "C0", "C17")  # mended before a person sees it
 
+    def test_a_cold_mail_in_vietnam_names_the_risk(self):
+        for country, warned in (("VN", True), ("MY", False), ("", False)):
+            _, found = rules.check(step(lead={**step().lead, "marketing_consent": "", "country": country}))
+            self.assertEqual(any(f.rule == "C0" and "91/2020" in f.why for f in found), warned, country)
+
     def test_a_signature_is_no_part_of_the_message(self):
         told = PROFILE.replace("0988 716 092", "0901 050 517")
         text = ("Hi Minh Phat team,\n\nWe saw that you run 12 venues. Guest Wi-Fi often costs money and brings nothing back. " + "We sell it. " * 32

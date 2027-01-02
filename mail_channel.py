@@ -311,10 +311,29 @@ _OPT_OUT_ABROAD = re.compile(
 )
 
 
+# "Bên em không quan tâm." ends contact as "not interested" does, but only as a whole
+# clause: "không quan tâm giá" is about something else, and "hiện chưa", "để sau" is a
+# customer to ask again later, which the bot reading the mail sees to.
+_NO_INTEREST = re.compile(
+    r"\bkhông( còn)? (quan tâm|có nhu cầu|nhu cầu)( (đến|tới|về|với))?( (dịch vụ|sản phẩm|giải pháp|phần mềm|lời mời|đề nghị))?"
+    r"( (này|đó|của [^.,!?;\n]{1,40}))?( (nhé|nha|ạ|đâu|nữa|em|anh|chị|bạn))*\s*([.,!;\n]|\Z)",
+    re.IGNORECASE,
+)
+_NOT_FINAL = re.compile(
+    r"\b(hiện|lúc này|bây giờ|thời điểm|giai đoạn|chưa|tạm|sau|khi nào|tháng|quý|năm|tuần|nếu|nhưng|không phải|sao)\b", re.IGNORECASE)
+
+
+def _not_interested(text: str) -> bool:
+    # Cut at the ends of sentences; a line that only wraps is not one.
+    parts = re.findall(r"[^.!?]+[.!?]*", unicodedata.normalize("NFC", text))
+    return any(_NO_INTEREST.search(p) and not _NOT_FINAL.search(p) and not p.endswith("?") for p in parts)
+
+
 def opted_out(text: str) -> bool:
     """A clear "do not write to me". The words are ones a customer uses to end
     contact; a wrong match only means that a person sends the next mail."""
-    return bool(_OPT_OUT.search(text) or _STOP_WORD.match(text) or _OPT_OUT_ABROAD.search(unicodedata.normalize("NFKC", text)))
+    return bool(_OPT_OUT.search(text) or _STOP_WORD.match(text) or _not_interested(text)
+                or _OPT_OUT_ABROAD.search(unicodedata.normalize("NFKC", text)))
 
 
 def unread_after(cfg: Config, validity: str | None, last: int) -> tuple[str, int, list[tuple[int, bytes]]]:

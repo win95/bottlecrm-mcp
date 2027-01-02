@@ -19,7 +19,7 @@ from typing import Any
 import mail_channel
 import server
 
-VERSION = "bản 8"
+VERSION = "bản 9"
 STEP, ANSWER = "step", "answer"
 APPROVE, RETURN, PERSON = "approve", "return", "person"
 SAYS = {APPROVE: "DUYỆT", RETURN: "TRẢ LẠI để sửa", PERSON: "CHUYỂN NGƯỜI"}
@@ -313,7 +313,9 @@ def check(case: CaseFile) -> tuple[str, list[Finding]]:
                     or any(_mail_of(case, i) or not _bot(case, i) for i in inbound))
         allowed = cold and case.cold_first and step == 0
         if cold and not allowed:
-            person("C0", "chưa có căn cứ liên hệ: khách chưa tự tìm đến và chưa ai ghi khách đồng ý nhận tin")
+            person("C0", "chưa có căn cứ liên hệ: khách chưa tự tìm đến và chưa ai ghi khách đồng ý nhận tin"
+                   + (". Nghị định 91/2020 coi thư này là thư rác nếu khách chưa đồng ý; duyệt là chấp nhận rủi ro bị phạt"
+                      if norm(lead.get("country")) == "vn" else ""))
         task = next((t for t in case.tasks if t["id"] == view["followup_task_id"]), None)
         if not task or not re.match(rf"\s*\[LIFE\]\s*D\+{step}\b", task["title"], re.I):
             person("C1", f"ticket không gắn đúng task [LIFE] D+{step} của lead")

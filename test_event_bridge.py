@@ -436,8 +436,10 @@ class Bridge(unittest.TestCase):
         self.store.add(eb._event("task:x", "research", "Content"), "failed")
         self.store._run("UPDATE event SET updated=?", now.timestamp() - 60)
         self.store.set_meta("leads", json.dumps({"address": {"AWING": 3}}))
+        self.assertNotIn("Email 7 ngày", eb.morning_report(self.store, now))
+        self.patch(self.store, "mail_week", lambda: (40, 2, 1))
         text = eb.morning_report(self.store, now)
-        for part in ("Địa chỉ bưu chính trong hồ sơ khách thuê, có rồi bot mới viết thư đầu: AWING (3 lead đang chờ)", "1. Chuẩn bị 1 cuộc hẹn sắp tới: A (29/12)\n", "2. Duyệt 1 yêu cầu: Gửi D+0 — A\n", "3. Gửi tay rồi đóng, hoặc hủy 1 tin đã duyệt mà chưa gửi: Gửi D+0 — B\n", "KHÔNG gửi lại: Bản cũ", "VIỆC KHÁC\n- Làm 1 việc đến hạn: Gọi A (trễ từ 26/12)\n",
+        for part in ("Email 7 ngày qua: 40 thư gửi khách, 2 bị trả lại, 1 khách xin dừng. Trả lại từ 3%", "Địa chỉ bưu chính trong hồ sơ khách thuê, có rồi bot mới viết thư đầu: AWING (3 lead đang chờ)", "1. Chuẩn bị 1 cuộc hẹn sắp tới: A (29/12)\n", "2. Duyệt 1 yêu cầu: Gửi D+0 — A\n", "3. Gửi tay rồi đóng, hoặc hủy 1 tin đã duyệt mà chưa gửi: Gửi D+0 — B\n", "KHÔNG gửi lại: Bản cũ", "VIỆC KHÁC\n- Làm 1 việc đến hạn: Gọi A (trễ từ 26/12)\n",
                      "Ghi kết quả 1 cuộc hẹn đã qua ngày (đã họp, khách không tới): X (25/12)", "Xử lý 1 việc triển khai hoặc hỗ trợ đến hạn: [DELIV] 1. Brief (từ 27/12)", "\n- Điền dòng Địa chỉ", "\n- Kiểm tra 1 bước bị dừng: Content task:x", "1 deal đứng yên lâu: Deal cũ", "chưa có hạn: Gọi B", "cho 1 lead; để trống",
                      "- 1 mốc nhắc khác", "- AWING: 1 lead (0 mới), đã gửi thư cho 0", "- Sell AI: 1 lead (1 mới), đã gửi thư cho 1 (1 mới)",
                      "Deal đang mở: 2", "Chưa đặt mục tiêu"):
