@@ -164,8 +164,8 @@ class Service(unittest.TestCase):
         self.assertIn("Địa chỉ bưu chính", so.check(contract())[0][0])
         self.profiles.clear()
         self.assertEqual(len(so.check(contract())[0]), 1)
-        notes = so.check(contract(**{"Ngôn ngữ": "Tiếng Nhật", "Thị trường": "Nhật Bản"}))[1]
-        self.assertEqual([any(w in n for n in notes) for w in ("Tiếng Nhật", "Nhật Bản", "ghi bằng USD")], [True] * 3)
+        notes = so.check(contract(**{"Ngôn ngữ": "Tiếng Nhật", "Thị trường": "Singapore"}))[1]
+        self.assertEqual([any(w in n for n in notes) for w in ("Tiếng Nhật", "Singapore", "ghi bằng USD")], [True] * 3)
 
     def test_check_compares_with_the_price_list(self):
         notes = lambda **t: " / ".join(so.check(contract(**t))[1])
@@ -230,6 +230,30 @@ class Service(unittest.TestCase):
             self.assertEqual(rounds(2027, 1, day), week)
         self.assertEqual(rounds(2027, 1, 18), {"2027-01-18": (20, "B", "1/3")})
 
+    def test_several_markets_take_turns(self):
+        self.articles[0]["description"] = terms(**{
+            **ABROAD, "Gói": "Partner", "Lead mới mỗi tuần": "75", "Thị trường": "Malaysia, Japan, US Califolia",
+            "Tệp khách hàng": "Malaysia: IT ở Penang; Malaysia: Agency ở Selangor; Mỹ: Phần mềm ở Los Angeles County; Nhật: Phần mềm ở Tokyo"})
+        c = so.contracts()[0]
+        self.assertEqual((c.problems, so.searched(c.markets)), ([], ["Malaysia", "Nhật", "Mỹ (California)"]))
+        friday = lambda day: [(d["country"], d["audience"]) for _, a, _, d in so.events(self.store, datetime(2027, 1, day, 9, tzinfo=so.server._TZ)) if a == "campaign"]
+        my, my2, jp, us = ("Malaysia", "IT ở Penang"), ("Malaysia", "Agency ở Selangor"), ("Nhật", "Phần mềm ở Tokyo"), ("Mỹ (California)", "Phần mềm ở Los Angeles County")
+        self.assertEqual((friday(15), friday(22)), ([my, jp, us, my2], [jp, us, my, jp]))
+        notes = " / ".join(so.check(c)[1])
+        for text in ("Malaysia: mọi thư đầu", "Nhật: chỉ được gửi", "chỉ có danh sách công ty ở bang California"):
+            self.assertIn(text, notes)
+        self.assertNotIn("do người đưa vào", notes)
+
+    def test_markets_and_audiences_must_fit(self):
+        for market in ("California", "Mỹ", "US", "USA (California)", "mỹ (california)", "US California"):
+            self.assertEqual(so.searched(market), ["Mỹ (California)"], market)
+        self.assertEqual((so.searched("Úc; Singapore"), so.unsearched("Malaysia; Singapore")), ([], ["Singapore"]))
+        two = {**ABROAD, "Thị trường": "Malaysia; Nhật"}
+        self.assertEqual(so.targets(contract(**{**two, "Tệp khách hàng": "Phần mềm"})), {"Malaysia": ["Phần mềm"], "Nhật": ["Phần mềm"]})
+        for audience in ("Malaysia: IT", "Malaysia: IT; Nhật: IT; Mỹ: IT"):
+            self.assertEqual(len(contract(**{**two, "Gói": "Partner", "Tệp khách hàng": audience}).problems), 1, audience)
+        self.assertEqual(len(contract(**{"Thị trường": "Việt Nam; Mỹ"}).problems), 1)
+
     def test_the_search_also_runs_in_malaysia(self):
         self.articles[0]["description"] = terms(**ABROAD)
         self.assertEqual(self.events(2027, 1, 11, 9)["campaign"][2]["country"], "Malaysia")
@@ -244,7 +268,7 @@ class Service(unittest.TestCase):
         self.profiles.append({"id": "k2", "title": "[KHÁCH THUÊ] Công ty A", "description": PROFILE})
         self.articles[0]["description"] = terms(**{"Thị trường": "Việt Nam; Mỹ"})
         self.assertNotIn("campaign", self.events(2027, 1, 11, 9))
-        self.articles[0]["description"] = terms(**{"Thị trường": "Nhật"})
+        self.articles[0]["description"] = terms(**{"Thị trường": "Singapore"})
         self.assertNotIn("campaign", self.events(2027, 1, 11, 9))
         self.articles[0]["description"] = terms(**{"Gói": None})
         self.assertTrue(all(k.startswith("ready") for k in self.events(2027, 1, 20, 9)))
@@ -357,8 +381,8 @@ class Service(unittest.TestCase):
         self.assertEqual(names(**abroad), ["wrote", "agreed"])
         self.assertEqual(names(**abroad, **{"Danh sách gọi": "cả khách chưa phản hồi"}), ["wrote", "agreed", "cold"])
         self.assertEqual(names(**{"Danh sách gọi": "không"}), [])
-        for market in ("Việt Nam", "Việt Nam; Mỹ"):  # never a cold call in Vietnam
-            self.assertEqual(len(contract(**{"Thị trường": market, "Danh sách gọi": "cả khách chưa phản hồi"}).problems), 1)
+        for market, count in (("Việt Nam", 1), ("Việt Nam; Mỹ", 2)):  # never a cold call in Vietnam
+            self.assertEqual(len(contract(**{"Thị trường": market, "Danh sách gọi": "cả khách chưa phản hồi"}).problems), count)
         self.assertEqual(len(contract(**{"Danh sách gọi": "tất cả"}).problems), 1)
 
     def test_call_list(self):

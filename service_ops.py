@@ -41,18 +41,21 @@ MIN_MINUTES = 15  # a shorter meeting is not a qualified one, as sell-ai.store s
 OBJECTION_DAYS = 2  # "48 giờ làm việc", read as two working days; a contract may say otherwise
 ROUND = 20  # the most new leads crm-ai-prospect takes in one turn
 MAX_NEW_LEADS = 5 * ROUND  # a week: one round each working day
-LETTERS = {"Việt Nam": 3}  # to a company that does not answer, the first mail included
-LETTERS_ABROAD = 2
+# Letters to a company that does not answer, the first mail included.
+LETTERS = {"Việt Nam": 3, "Malaysia": 2, "Mỹ (California)": 3, "Nhật": 2}
 REMIND_BEFORE = timedelta(days=14)
 REVIEW_BEFORE = timedelta(days=7)  # the last review, while the client still decides
 BOT_LANGUAGES = {"tiếng việt", "vietnamese", "vi", "tiếng anh", "english", "en"}
-# The countries the bots can search by themselves: places-api has their companies, and the
-# rules for writing to them are in the Knowledge base. Japan is left to a person: most
-# companies there may not be written to, and the bots do not write Japanese.
-SEARCHED = {"Việt Nam": re.compile(r"việt nam|viet ?nam|toàn quốc", re.I), "Malaysia": re.compile(r"malaysia", re.I)}
-
-
-COUNTRY = {"Việt Nam": "VN", "Malaysia": "MY"}
+# The markets the bots can search by themselves: places-api has their companies (of the US
+# only California), and the rules for writing to them are in the Knowledge base.
+HOME = "Việt Nam"
+SEARCHED = {
+    HOME: re.compile(r"việt nam|viet ?nam|toàn quốc", re.I),
+    "Malaysia": re.compile(r"malaysia", re.I),
+    "Mỹ (California)": re.compile(r"(?:mỹ|hoa kỳ|usa?)?[\s(-]*cali\w*\)?|mỹ|hoa kỳ|usa?", re.I),
+    "Nhật": re.compile(r"nhật(?: bản)?|japan", re.I),
+}
+COUNTRY = {HOME: "VN", "Malaysia": "MY", "Mỹ (California)": "US", "Nhật": "JP"}
 # Who goes on the daily call list. In Vietnam a sales call without consent is a spam call
 # (Decree 91/2020, article 3), so companies that never answered are only called abroad,
 # and only when the contract says so.
@@ -128,9 +131,29 @@ class Contract:
         return not self.problems and self.start <= day <= self.end
 
 
-def searched(markets: str) -> str:
-    """The country the weekly search runs in, or "" when a person brings the companies."""
-    return next((name for name, form in SEARCHED.items() if form.fullmatch(markets.strip())), "")
+def _market(text: str) -> str:
+    return next((name for name, form in SEARCHED.items() if form.fullmatch(text.strip())), "")
+
+
+def searched(markets: str) -> list[str]:
+    """The markets the weekly search runs in; none when a person brings the companies."""
+    return list(dict.fromkeys(filter(None, map(_market, re.split("[;,]", markets)))))
+
+
+def unsearched(markets: str) -> list[str]:
+    return [x.strip() for x in re.split("[;,]", markets) if x.strip() and not _market(x)]
+
+
+def targets(c: Contract) -> dict[str, list[str]]:
+    """What to look for in each market. "Malaysia: công ty IT ở Penang" is for that market
+    only; an audience without a market in front is for all of them."""
+    found: dict[str, list[str]] = {name: [] for name in searched(c.markets)}
+    for audience in c.audiences:
+        where, _, what = audience.partition(":")
+        name = _market(where) if what.strip() else ""
+        for market in [name] if name else found:
+            found.setdefault(market, []).append(what.strip() if name else audience)
+    return found
 
 
 def add_months(day: date, months: int) -> date:
@@ -235,7 +258,15 @@ def read_contract(client: str, article_id: str, text: str) -> Contract:
     take("calls", "Danh sách gọi", calls, required=False)
     take("days_off", "Ngày nghỉ", lambda v: frozenset(map(_day, _several(v))), required=False)
     take("objection_days", "Số ngày làm việc để từ chối", count(10), required=False)
-    if c.calls == ALL_CALLS and searched(c.markets) in ("", "Việt Nam"):
+    where = searched(c.markets)
+    if HOME in where and len(where) > 1:
+        c.problems.append("Thị trường: Việt Nam không ghi chung với nước khác, vì giá và luật gọi điện khác nhau")
+    for market, wanted in targets(c).items():
+        if market not in where:
+            c.problems.append(f"Tệp khách hàng có nhóm cho {market}, nhưng mục Thị trường không ghi nước này")
+        elif not wanted and c.audiences:
+            c.problems.append(f"Tệp khách hàng chưa có nhóm nào cho {market}")
+    if c.calls == ALL_CALLS and (not where or HOME in where):
         c.problems.append(f"Danh sách gọi \"{ALL_CALLS}\" chỉ dùng cho thị trường ngoài Việt Nam: ở Việt Nam, gọi quảng cáo khi chưa được đồng ý là cuộc gọi rác")
     if c.plan:
         known = PLANS[c.plan]
@@ -243,7 +274,7 @@ def read_contract(client: str, article_id: str, text: str) -> Contract:
             c.problems.append(f"gói {c.plan} có thời hạn ít nhất {known.months} tháng, không phải \"{c.term}\"")
         if known.audiences and len(c.audiences) > known.audiences:
             c.problems.append(f"gói {c.plan} có tối đa {known.audiences} tệp khách hàng, hợp đồng ghi {len(c.audiences)}")
-        if not known.vietnam and searched(c.markets) == "Việt Nam":
+        if not known.vietnam and HOME in where:
             c.problems.append(f"gói {c.plan} không bán cho thị trường Việt Nam")
         if not known.calls and not server._client_line(text, "Danh sách gọi"):
             c.calls = NO_CALLS
@@ -294,14 +325,23 @@ def check(c: Contract) -> tuple[list[str], list[str]]:
                 notes.append(f"không thấy mục \"{part}\" trong hồ sơ khách thuê")
     if other := [x for x in c.languages if x.lower() not in BOT_LANGUAGES]:
         notes.append(f"hệ thống chỉ tự viết và trả lời bằng tiếng Việt và tiếng Anh: {', '.join(other)} cần người viết hoặc soát từng thư")
-    if c.markets and not searched(c.markets):
-        notes.append(f"hệ thống chỉ tự tìm khách ở một nước trong số {', '.join(SEARCHED)}: thị trường \"{c.markets}\" cần danh sách công ty do người đưa vào")
-    if searched(c.markets) == "Malaysia":
+    where = searched(c.markets)
+    if other := unsearched(c.markets):
+        notes.append(f"hệ thống chỉ tự tìm khách ở {', '.join(SEARCHED)}: thị trường \"{', '.join(other)}\" cần danh sách công ty do người đưa vào")
+    if len(where) > 1:
+        notes.append(f"các đợt tìm khách đi lần lượt qua {', '.join(where)}; số lead mỗi tuần là tổng của các nước")
+        if loose := [a for a in c.audiences if not (a.partition(":")[2].strip() and _market(a.partition(":")[0]))]:
+            notes.append(f"nhóm không ghi nước ở đầu được tìm ở mọi nước trong hợp đồng: {'; '.join(loose)}")
+    if "Mỹ (California)" in where:
+        notes.append("Mỹ: chỉ có danh sách công ty ở bang California; mọi thư đầu cho khách lạnh chờ người duyệt, tối đa 3 thư; người nhận ở California tự kiện được nếu tiêu đề gây hiểu lầm")
+    if "Nhật" in where:
+        notes.append("Nhật: chỉ được gửi cho công ty tự đăng email trên website và không ghi từ chối thư quảng cáo, nên nhiều công ty sẽ bị bỏ qua; thư viết bằng tiếng Anh, khách trả lời tiếng Nhật thì người trả lời")
+    if "Malaysia" in where:
         notes.append("Malaysia: mọi thư đầu cho khách lạnh chờ người duyệt, tối đa 2 thư khi khách không trả lời; luật chống thư rác ở đó chưa rõ ngày hiệu lực, nên hỏi luật sư trước khi gửi nhiều")
-        if any(x.lower() not in ("tiếng anh", "english", "en") for x in c.languages):
-            notes.append("thư sang Malaysia viết bằng tiếng Anh, hợp đồng ghi ngôn ngữ khác")
+    if where and HOME not in where and any(x.lower() not in ("tiếng anh", "english", "en") for x in c.languages):
+        notes.append(f"thư sang {', '.join(where)} viết bằng tiếng Anh, hợp đồng ghi ngôn ngữ khác")
     if not c.problems:
-        known, home = PLANS[c.plan], searched(c.markets) == "Việt Nam"
+        known, home = PLANS[c.plan], HOME in where
         price, unit = (known.vietnam, "VND") if home else (known.abroad, "USD")
         if c.currency != unit:
             notes.append(f"bảng giá cho thị trường này ghi bằng {unit}, hợp đồng dùng {c.currency}: kiểm tra số tiền đã đổi theo tỷ giá ghi trong báo giá")
@@ -312,11 +352,11 @@ def check(c: Contract) -> tuple[list[str], list[str]]:
         if c.meeting:
             notes.append(f"phí mỗi cuộc hẹn {money(c.meeting, c.currency)}: bảng giá không thu khoản này")
         need = -(-price.companies * 12 // 52)
-        if searched(c.markets) and c.new_leads < need:
+        if where and c.new_leads < need:
             notes.append(f"gói {c.plan} ghi khoảng {price.companies} công ty mỗi tháng, tức ít nhất {need} lead mỗi tuần; hợp đồng ghi {c.new_leads}")
         if c.plan == "Partner":
             notes.append("gói Partner có CRM và hộp thư riêng do mình cài, phải xong trước ngày bắt đầu; bài này chỉ chạy phần tìm khách trên hệ thống chung")
-        letters, room = c.new_leads * LETTERS.get(searched(c.markets), LETTERS_ABROAD), 5 * mail_channel.config().per_day
+        letters, room = round(c.new_leads * sum(LETTERS[x] for x in where) / len(where)) if where else c.new_leads * 2, 5 * mail_channel.config().per_day
         if room and letters > room:
             notes.append(f"{c.new_leads} lead mỗi tuần cần tới {letters} thư mỗi tuần, mà hộp thư chỉ gửi {room} thư trong 5 ngày làm việc, chung cho mọi khách (MAIL_MAX_PER_DAY)")
     if c.new_leads and not c.problems:
@@ -652,7 +692,7 @@ def to_call(store: Any, c: Contract, leads: list[dict[str, Any]]) -> list[tuple[
         if any(mail_channel.opted_out(i.get("body") or "") for i in talks if i["direction"] == "inbound"):
             continue
         warm = bool(lead.get("last_enquiry_at") or lead.get("marketing_consent") == "given" or any(i["direction"] == "inbound" for i in talks))
-        abroad = lead.get("country") == COUNTRY.get(searched(c.markets)) != "VN"
+        abroad = lead.get("country") in {COUNTRY[x] for x in searched(c.markets)} - {"VN"}
         why = "warm" if warm else "cold"
         if (lead["id"], why) in done or not (warm or c.calls == ALL_CALLS and abroad):
             continue
@@ -671,7 +711,7 @@ def to_call(store: Any, c: Contract, leads: list[dict[str, Any]]) -> list[tuple[
 def call_sheet(c: Contract, found: list[tuple[dict[str, Any], str, str]]) -> str:
     """What the caller needs. Every word about the product comes from the client's profile."""
     profile = server._client_profile(c.client)["profile"]
-    abroad = searched(c.markets) not in ("", "Việt Nam")
+    abroad = bool(where := searched(c.markets)) and HOME not in where
     hello, ask, invite, out = SCRIPT["en" if abroad else "vi"]
     about = (server._client_line(profile, "English") or _part(profile, "TIẾNG ANH")) if abroad else _part(profile, "BÁN GÌ")
     who = {"client": server._client_line(profile, "Tên gửi thư") or c.client, "address": server._client_line(profile, "Địa chỉ bưu chính")}
@@ -762,13 +802,15 @@ def events(store: Any, now: datetime) -> Iterator[tuple[str, str, str | None, di
                     "client": c.client, "when": when, "plan": c.plan, "start": f"{c.start:%d/%m/%Y}", "end": f"{c.end:%d/%m/%Y}", "ask": ask}
         if c.runs_on(today) and not problems and c.calls != NO_CALLS and now.weekday() < 5 and today not in c.days_off:
             yield f"service:{_key(c)}:calls:{today}", "service", None, {"client": c.client, "step": "calls"}
-        if c.runs_on(today) and not problems and c.new_leads and now.weekday() < 5 and searched(c.markets):
+        if c.runs_on(today) and not problems and c.new_leads and now.weekday() < 5 and (wanted := list(targets(c).items())):
             # A round a day from Monday on, so the research and the letters spread over the week.
             rounds, week = -(-c.new_leads // ROUND), (monday - c.start).days // 7
             for n in range(min(rounds, now.weekday() + 1)):
+                turn = week * rounds + n  # since the start: the markets in turn, then the audiences of each
+                market, audiences = wanted[turn % len(wanted)]
                 yield f"campaign:{_key(c)}:{monday}" + (f":{n + 1}" if n else ""), "campaign", "Prospector", {
-                    "client": c.client, "count": min(ROUND, c.new_leads - n * ROUND), "audience": c.audiences[(week + n) % len(c.audiences)],
-                    "country": searched(c.markets), "round": f"{n + 1}/{rounds}"}
+                    "client": c.client, "count": min(ROUND, c.new_leads - n * ROUND), "audience": audiences[turn // len(wanted) % len(audiences)],
+                    "country": market, "round": f"{n + 1}/{rounds}"}
 
 
 def _person(name: str, text: str, due: date) -> None:
