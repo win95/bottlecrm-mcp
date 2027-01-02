@@ -10,8 +10,8 @@ The event bridge calls `events` now and then and `handle` for each event. Everyt
 here is plain arithmetic on CRM records, without a bot turn; only the weekly search for
 new leads starts one. Nothing is sent to a client: reports and fee statements become a
 Document and a [HUMAN] task, and a person sends them. Calls are made by people too, from
-a list of who may be called, with what to say. A meeting is charged only when a
-person marked it "Đạt" in the CRM.
+a list of who may be called, with what to say. The plans have no fee per meeting; where a
+contract does have one, a meeting is charged only when a person marked it "Đạt" in the CRM.
 
     docker exec crm-stack-event-bridge python service_ops.py             every contract
     docker exec crm-stack-event-bridge python service_ops.py check NAME  what is missing before the start
@@ -39,7 +39,10 @@ import server
 ARTICLE = "[HỢP ĐỒNG]"  # crm_create_kb refuses this title to bots
 MIN_MINUTES = 15  # a shorter meeting is not a qualified one, as sell-ai.store says
 OBJECTION_DAYS = 2  # "48 giờ làm việc", read as two working days; a contract may say otherwise
-MAX_NEW_LEADS = 20  # a week, the most crm-ai-prospect takes in one round
+ROUND = 20  # the most new leads crm-ai-prospect takes in one turn
+MAX_NEW_LEADS = 5 * ROUND  # a week: one round each working day
+LETTERS = {"Việt Nam": 3}  # to a company that does not answer, the first mail included
+LETTERS_ABROAD = 2
 REMIND_BEFORE = timedelta(days=14)
 REVIEW_BEFORE = timedelta(days=7)  # the last review, while the client still decides
 BOT_LANGUAGES = {"tiếng việt", "vietnamese", "vi", "tiếng anh", "english", "en"}
@@ -61,26 +64,31 @@ MEETING_RATE = (0.003, 0.02)
 
 
 @dataclass(frozen=True)
+class Price:
+    setup: int
+    monthly: int
+    companies: int  # contacted a month
+
+
+@dataclass(frozen=True)
 class Plan:
-    """What sell-ai.store says about a plan. Amounts are starting prices there, so a
-    contract outside them is worth a second look and not an error."""
+    """The plans on sell-ai.store since 02/01/2027, without tax. The price follows the
+    market where the client wants customers. A contract with other amounts is worth a
+    second look and not an error."""
 
-    terms: tuple[str, ...]
+    months: int  # at least
     audiences: int | None
-    languages: int | None
-    currency: str
-    setup: tuple[int, int]
-    monthly: tuple[int, int]
-    meeting: tuple[int, int]
+    calls: bool  # a call list is part of it
+    abroad: Price  # USD
+    vietnam: Price | None  # VND; None: not sold there
 
 
-M = 1_000_000
 PLANS = {
-    "Pilot": Plan(("60 ngày", "90 ngày"), 1, 1, "VND", (5 * M, 8 * M), (9 * M, 12 * M), (1_200_000, 1_800_000)),
-    "Growth": Plan(tuple(f"{n} tháng" for n in range(3, 7)), 3, 2, "VND", (10 * M, 15 * M), (18 * M, 25 * M), (1_500_000, 2_500_000)),
-    "Scale": Plan(tuple(f"{n} tháng" for n in range(6, 13)), None, None, "VND", (20 * M, 30 * M), (35 * M, 45 * M), (2 * M, 3 * M)),
-    "Global": Plan(("60 ngày", "90 ngày", *(f"{n} tháng" for n in range(3, 7))), None, None, "USD", (800, 1200), (1500, 2500), (150, 300)),
+    "Starter": Plan(2, 1, False, Price(333, 789, 100), None),
+    "Growth": Plan(3, 2, True, Price(411, 990, 200), Price(9_900_000, 16_986_000, 100)),
+    "Partner": Plan(3, None, True, Price(987, 1190, 300), Price(20_690_000, 24_986_000, 200)),
 }
+MAX_MONTHS = 12
 
 
 @dataclass
@@ -94,7 +102,7 @@ class Contract:
     currency: str = "VND"
     setup: int = 0
     monthly: int = 0
-    meeting: int = 0
+    meeting: int = 0  # a fee per meeting, in no plan now
     cap: int | None = None  # the most a period's meetings may cost
     audiences: list[str] = field(default_factory=list)
     languages: list[str] = field(default_factory=list)
@@ -108,12 +116,8 @@ class Contract:
     problems: list[str] = field(default_factory=list)  # with any of these nothing runs
 
     def periods(self) -> list[tuple[date, date]]:
-        """Billing periods: 30 days each in a term of days, else calendar months."""
-        count, unit = self.term.split()
-        if unit == "ngày":
-            days = [self.start + timedelta(days=30 * n) for n in range(int(count) // 30 + 1)]
-        else:
-            days = [add_months(self.start, n) for n in range(int(count) + 1)]
+        """Billing periods: calendar months from the first day on."""
+        days = [add_months(self.start, n) for n in range(int(self.term.split()[0]) + 1)]
         return [(a, b - timedelta(days=1)) for a, b in zip(days, days[1:])]
 
     @property
@@ -187,6 +191,11 @@ def read_contract(client: str, article_id: str, text: str) -> Contract:
             raise ValueError(f"không có gói \"{value}\", chỉ có {', '.join(PLANS)}")
         return known[value.lower()]
 
+    def months(value: str) -> str:
+        if not (m := re.fullmatch(r"(\d+) tháng", " ".join(value.lower().split()))) or not 1 <= int(m[1]) <= MAX_MONTHS:
+            raise ValueError(f"\"{value}\" không phải số tháng, ví dụ 3 tháng (nhiều nhất {MAX_MONTHS})")
+        return m[0]
+
     def currency(value: str) -> str:
         if value.upper() not in ("VND", "USD"):
             raise ValueError("chỉ nhận VND hoặc USD")
@@ -211,11 +220,11 @@ def read_contract(client: str, article_id: str, text: str) -> Contract:
 
     take("plan", "Gói", plan)
     take("start", "Ngày bắt đầu", _day)
-    take("term", "Thời hạn", lambda v: " ".join(v.lower().split()))
+    take("term", "Thời hạn", months)
     take("currency", "Tiền tệ", currency)
     take("setup", "Phí triển khai", _amount)
     take("monthly", "Phí duy trì mỗi tháng", _amount)
-    take("meeting", "Phí mỗi cuộc hẹn", _amount)
+    take("meeting", "Phí mỗi cuộc hẹn", _amount, required=False)
     take("cap", "Trần phí cuộc hẹn mỗi kỳ", _amount, required=False)
     take("audiences", "Tệp khách hàng", _several)
     take("languages", "Ngôn ngữ", _several)
@@ -228,13 +237,16 @@ def read_contract(client: str, article_id: str, text: str) -> Contract:
     take("objection_days", "Số ngày làm việc để từ chối", count(10), required=False)
     if c.calls == ALL_CALLS and searched(c.markets) in ("", "Việt Nam"):
         c.problems.append(f"Danh sách gọi \"{ALL_CALLS}\" chỉ dùng cho thị trường ngoài Việt Nam: ở Việt Nam, gọi quảng cáo khi chưa được đồng ý là cuộc gọi rác")
-    if c.plan and c.term:
+    if c.plan:
         known = PLANS[c.plan]
-        if c.term not in known.terms:
-            c.problems.append(f"gói {c.plan} có thời hạn {', '.join(known.terms)}, không phải \"{c.term}\"")
-        for have, most, what in ((c.audiences, known.audiences, "tệp khách hàng"), (c.languages, known.languages, "ngôn ngữ")):
-            if most and len(have) > most:
-                c.problems.append(f"gói {c.plan} có tối đa {most} {what}, hợp đồng ghi {len(have)}")
+        if c.term and int(c.term.split()[0]) < known.months:
+            c.problems.append(f"gói {c.plan} có thời hạn ít nhất {known.months} tháng, không phải \"{c.term}\"")
+        if known.audiences and len(c.audiences) > known.audiences:
+            c.problems.append(f"gói {c.plan} có tối đa {known.audiences} tệp khách hàng, hợp đồng ghi {len(c.audiences)}")
+        if not known.vietnam and searched(c.markets) == "Việt Nam":
+            c.problems.append(f"gói {c.plan} không bán cho thị trường Việt Nam")
+        if not known.calls and not server._client_line(text, "Danh sách gọi"):
+            c.calls = NO_CALLS
     return c
 
 
@@ -288,17 +300,25 @@ def check(c: Contract) -> tuple[list[str], list[str]]:
         notes.append("Malaysia: mọi thư đầu cho khách lạnh chờ người duyệt, tối đa 2 thư khi khách không trả lời; luật chống thư rác ở đó chưa rõ ngày hiệu lực, nên hỏi luật sư trước khi gửi nhiều")
         if any(x.lower() not in ("tiếng anh", "english", "en") for x in c.languages):
             notes.append("thư sang Malaysia viết bằng tiếng Anh, hợp đồng ghi ngôn ngữ khác")
-    if c.plan in PLANS:
-        known = PLANS[c.plan]
-        for what, value, (low, high) in (
-            ("phí triển khai", c.setup, known.setup), ("phí duy trì", c.monthly, known.monthly), ("phí mỗi cuộc hẹn", c.meeting, known.meeting),
-        ):
-            if value and c.currency == known.currency and not low <= value <= high:
-                notes.append(f"{what} {money(value, c.currency)} nằm ngoài khoảng trên sell-ai.store ({money(low)}–{money(high, c.currency)})")
-        if c.currency != known.currency:
-            notes.append(f"sell-ai.store ghi giá gói {c.plan} bằng {known.currency}, hợp đồng dùng {c.currency}")
-        if c.plan == "Scale" and c.cap is None:
-            notes.append("gói Scale hứa có trần phí, hợp đồng chưa ghi \"Trần phí cuộc hẹn mỗi kỳ\"")
+    if not c.problems:
+        known, home = PLANS[c.plan], searched(c.markets) == "Việt Nam"
+        price, unit = (known.vietnam, "VND") if home else (known.abroad, "USD")
+        if c.currency != unit:
+            notes.append(f"bảng giá cho thị trường này ghi bằng {unit}, hợp đồng dùng {c.currency}: kiểm tra số tiền đã đổi theo tỷ giá ghi trong báo giá")
+        else:
+            for what, value, listed in (("phí triển khai", c.setup, price.setup), ("phí duy trì", c.monthly, price.monthly)):
+                if value != listed:
+                    notes.append(f"{what} {money(value, unit)} khác bảng giá gói {c.plan} ({money(listed, unit)})")
+        if c.meeting:
+            notes.append(f"phí mỗi cuộc hẹn {money(c.meeting, c.currency)}: bảng giá không thu khoản này")
+        need = -(-price.companies * 12 // 52)
+        if searched(c.markets) and c.new_leads < need:
+            notes.append(f"gói {c.plan} ghi khoảng {price.companies} công ty mỗi tháng, tức ít nhất {need} lead mỗi tuần; hợp đồng ghi {c.new_leads}")
+        if c.plan == "Partner":
+            notes.append("gói Partner có CRM và hộp thư riêng do mình cài, phải xong trước ngày bắt đầu; bài này chỉ chạy phần tìm khách trên hệ thống chung")
+        letters, room = c.new_leads * LETTERS.get(searched(c.markets), LETTERS_ABROAD), 5 * mail_channel.config().per_day
+        if room and letters > room:
+            notes.append(f"{c.new_leads} lead mỗi tuần cần tới {letters} thư mỗi tuần, mà hộp thư chỉ gửi {room} thư trong 5 ngày làm việc, chung cho mọi khách (MAIL_MAX_PER_DAY)")
     if c.new_leads and not c.problems:
         leads = c.new_leads * round(((c.end - c.start).days + 1) / 7)
         text = f"{c.new_leads} lead mỗi tuần là khoảng {leads} lead trong cả thời hạn"
@@ -421,8 +441,8 @@ WORDS = {
         "new": "Công ty mới trong danh sách", "contacted": "Công ty đã liên hệ", "replied": "Công ty đã phản hồi",
         "met": "Cuộc hẹn đã diễn ra", "qualified": "Trong đó đã chốt đạt chuẩn", "stopped": "Công ty không muốn nhận tin",
         "who": "Công ty phản hồi trong tuần", "meetings": "Cuộc hẹn", "none": "Chưa có.",
-        "upcoming": "sắp diễn ra", "unrecorded": "đang xác nhận kết quả", "no_show": "khách không đến, không tính phí",
-        "rejected": "không đạt, không tính phí", "short": "không đủ thời lượng, không tính phí",
+        "upcoming": "sắp diễn ra", "unrecorded": "đang xác nhận kết quả", "no_show": "khách không đến{free}",
+        "rejected": "không đạt{free}", "short": "không đủ thời lượng{free}",
         "open": "đã họp {minutes} phút, anh/chị phản hồi trước hết ngày {until}", "lapsed": "đã họp {minutes} phút, đang chốt",
         "unproven": "đang xác nhận số phút", "done": "đạt chuẩn", "item": "Khoản", "amount": "Số tiền", "setup": "Phí triển khai (một lần)",
         "monthly": "Phí duy trì kỳ này", "each": "Cuộc hẹn đạt chuẩn: {n} × {fee}", "capped": "Giảm do chạm trần phí cuộc hẹn", "sum": "Tổng, chưa gồm thuế",
@@ -430,15 +450,16 @@ WORDS = {
         "s_booked": "Đã đặt hẹn", "s_closed": "Đã họp hoặc đã hẹn, không đạt", "s_stopped": "Không muốn nhận tin", "s_replied": "Đã phản hồi",
         "s_contacted": "Đã liên hệ, chưa phản hồi", "s_new": "Đang nghiên cứu hoặc chờ liên hệ",
         "list": "Cuộc hẹn được tính phí trong kỳ", "free": "Cuộc hẹn không tính phí",
-        "rule": "Cuộc hẹn đạt chuẩn: đúng khách mục tiêu, đúng người có thẩm quyền, có nhu cầu phù hợp và họp từ 15 phút. Khách không đến thì không tính phí.",
+        "rule": "Cuộc hẹn đạt chuẩn: đúng khách mục tiêu, đúng người có thẩm quyền, có nhu cầu phù hợp và họp từ 15 phút.",
+        "no_fee": ", không tính phí", "rule_fee": "Khách không đến thì không tính phí.",
     },
     "en": {
         "report": "Weekly report", "fees": "Fee statement", "until": "to", "results": "Results", "this": "This week", "total": "Since the start",
         "new": "New companies on the list", "contacted": "Companies contacted", "replied": "Companies that replied",
         "met": "Meetings held", "qualified": "Of which confirmed as qualified", "stopped": "Companies that opted out",
         "who": "Companies that replied this week", "meetings": "Meetings", "none": "None yet.",
-        "upcoming": "upcoming", "unrecorded": "result being confirmed", "no_show": "no-show, no fee",
-        "rejected": "not qualified, no fee", "short": "too short, no fee",
+        "upcoming": "upcoming", "unrecorded": "result being confirmed", "no_show": "no-show{free}",
+        "rejected": "not qualified{free}", "short": "too short{free}",
         "open": "held, {minutes} minutes; please respond by the end of {until}", "lapsed": "held, {minutes} minutes; being finalized",
         "unproven": "length being confirmed", "done": "qualified", "item": "Item", "amount": "Amount", "setup": "Setup fee (one-off)",
         "monthly": "Retainer for this period", "each": "Qualified meetings: {n} × {fee}", "capped": "Reduction: meeting fee cap reached", "sum": "Total, excluding tax",
@@ -446,7 +467,8 @@ WORDS = {
         "s_booked": "Meeting booked", "s_closed": "Met or booked, not qualified", "s_stopped": "Opted out", "s_replied": "Replied",
         "s_contacted": "Contacted, no reply yet", "s_new": "Being researched or waiting for first contact",
         "list": "Meetings charged in this period", "free": "Meetings not charged",
-        "rule": "A qualified meeting: the right target company, a person with authority, a matching need, and at least 15 minutes. No-shows are free.",
+        "rule": "A qualified meeting: the right target company, a person with authority, a matching need, and at least 15 minutes.",
+        "no_fee": ", no fee", "rule_fee": "No-shows are free.",
     },
 }
 
@@ -457,8 +479,14 @@ def _date(day: date, language: str) -> str:
 
 def _meeting_line(m: Meeting, c: Contract) -> str:
     w = WORDS[c.report_in]
-    said = w["done" if m.state == "qualified" else m.state].format(minutes=m.minutes, until=m.until and _date(m.until, c.report_in))
+    said = w["done" if m.state == "qualified" else m.state].format(
+        minutes=m.minutes, until=m.until and _date(m.until, c.report_in), free=w["no_fee"] if c.meeting else "")
     return f"- {m.company}, {_date(m.day, c.report_in)}: {said}"
+
+
+def _rule(c: Contract) -> str:
+    w = WORDS[c.report_in]
+    return w["rule"] + (f" {w['rule_fee']}" if c.meeting else "")
 
 
 def _local_day(value: Any) -> date | None:
@@ -520,13 +548,15 @@ def week_report(c: Contract, leads: list[dict[str, Any]], monday: date, today: d
         f"## {w['companies']}", "", f"| {w['company']} | {w['state']} |", "|---|---|",
         *(f"| {name} | {w['s_' + state]} |" for _, name, state in sorted(
             (_ORDER.index(states[x["id"]]), company(x), states[x["id"]]) for x in leads if _local_day(x["created_at"]) <= last)), "",
-        w["rule"], "",
+        _rule(c), "",
     ])
 
 
 def fee_lines(store: Any, c: Contract, leads: list[dict[str, Any]], period: tuple[date, date], today: date, keep: bool) -> list[dict[str, Any]]:
     """The meetings charged in this period: marked "Đạt", held up to its last day, and
     not charged before. So one that is settled late lands in the next statement."""
+    if not c.meeting:
+        return []
     name, client = period[0].isoformat(), server._norm(c.client)
     rows = store._all("SELECT * FROM service_fee WHERE client=?", client)
     taken = {r["lead"] for r in rows}
@@ -544,20 +574,25 @@ def fee_statement(c: Contract, leads: list[dict[str, Any]], lines: list[dict[str
     w, lang = WORDS[c.report_in], c.report_in
     items = [(w["setup"], c.setup)] if period[0] == c.start and c.setup else []
     items.append((w["monthly"], c.monthly))
-    fees = len(lines) * c.meeting
-    items.append((w["each"].format(n=len(lines), fee=money(c.meeting, c.currency)), fees))
-    if c.cap is not None and fees > c.cap:
-        items.append((w["capped"], c.cap - fees))
-    free = [m for m in meetings(c, leads, today) if period[0] <= m.day <= period[1] and m.state in ("no_show", "rejected", "short")]
+    meeting_part: list[str] = []
+    if c.meeting:
+        fees = len(lines) * c.meeting
+        items.append((w["each"].format(n=len(lines), fee=money(c.meeting, c.currency)), fees))
+        if c.cap is not None and fees > c.cap:
+            items.append((w["capped"], c.cap - fees))
+        free = [m for m in meetings(c, leads, today) if period[0] <= m.day <= period[1] and m.state in ("no_show", "rejected", "short")]
+        meeting_part = [
+            f"## {w['list']}", "",
+            *([f"- {r['company']}, {_date(date.fromisoformat(r['met']), lang)}, {r['minutes']} {'min' if lang == 'en' else 'phút'}" for r in lines] or [w["none"]]), "",
+            *([f"## {w['free']}", "", *(_meeting_line(m, c) for m in free), ""] if free else []),
+            _rule(c), "",
+        ]
     return "\n".join([
         f"# {title(c, 'fees', *period)}", "",
         f"| {w['item']} | {w['amount']} |", "|---|---:|",
         *(f"| {name} | {money(value, c.currency)} |" for name, value in items),
         f"| **{w['sum']}** | **{money(sum(v for _, v in items), c.currency)}** |", "",
-        f"## {w['list']}", "",
-        *([f"- {r['company']}, {_date(date.fromisoformat(r['met']), lang)}, {r['minutes']} {'min' if lang == 'en' else 'phút'}" for r in lines] or [w["none"]]), "",
-        *([f"## {w['free']}", "", *(_meeting_line(m, c) for m in free), ""] if free else []),
-        w["rule"], "",
+        *meeting_part,
     ])
 
 
@@ -728,8 +763,12 @@ def events(store: Any, now: datetime) -> Iterator[tuple[str, str, str | None, di
         if c.runs_on(today) and not problems and c.calls != NO_CALLS and now.weekday() < 5 and today not in c.days_off:
             yield f"service:{_key(c)}:calls:{today}", "service", None, {"client": c.client, "step": "calls"}
         if c.runs_on(today) and not problems and c.new_leads and now.weekday() < 5 and searched(c.markets):
-            audience = c.audiences[(monday - c.start).days // 7 % len(c.audiences)]
-            yield f"campaign:{_key(c)}:{monday}", "campaign", "Prospector", {"client": c.client, "count": c.new_leads, "audience": audience, "country": searched(c.markets)}
+            # A round a day from Monday on, so the research and the letters spread over the week.
+            rounds, week = -(-c.new_leads // ROUND), (monday - c.start).days // 7
+            for n in range(min(rounds, now.weekday() + 1)):
+                yield f"campaign:{_key(c)}:{monday}" + (f":{n + 1}" if n else ""), "campaign", "Prospector", {
+                    "client": c.client, "count": min(ROUND, c.new_leads - n * ROUND), "audience": c.audiences[(week + n) % len(c.audiences)],
+                    "country": searched(c.markets), "round": f"{n + 1}/{rounds}"}
 
 
 def _person(name: str, text: str, due: date) -> None:
@@ -796,7 +835,6 @@ def handle(store: Any, data: dict[str, Any], tell: Callable[[str, str, str], Non
         lines = fee_lines(store, c, leads, period, today, keep=True)
         name, text = title(c, "fees", *period), fee_statement(c, leads, lines, period, today)
         verb = "Kiểm tra và gửi đối soát phí"
-        asks.append("hoa hồng (nếu hợp đồng có) không nằm trong bảng này, cần tự tính")
     made = server.crm_create_document(name, text, shared_to="Duc Tran")
     inside = (f"Người nhận: {c.report_to}\nTài liệu trong CRM (Documents): {name}\n"
               + (f"\nXem trước khi gửi, KHÔNG gửi phần này cho khách:\n{_bullets(asks)}\n" if asks else ""))

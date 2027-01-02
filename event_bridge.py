@@ -186,7 +186,7 @@ ORDER = (
     "kèm id bản ghi đã tạo hoặc sửa."
 )
 CAMPAIGN = (  # client and audience come from a contract that an ADMIN approved
-    "[LỊCH] Tìm khách mới trong tuần cho khách thuê {client}, theo skill crm-ai-prospect.\n"
+    "[LỊCH] Tìm khách mới trong tuần cho khách thuê {client}, theo skill crm-ai-prospect. Đợt {round} của tuần, mỗi đợt một task [PROSPECT].\n"
     "- Nhóm cần tìm: {audience}. Nước: {country}. Nhập tối đa {count} lead, client=\"{client}\".\n"
     "- Thà ít mà đúng nhóm: không đủ công ty phù hợp thì nhập ít hơn và nói rõ trong task [PROSPECT]."
 )
@@ -1849,7 +1849,7 @@ def prompt(action: str, data: dict[str, Any]) -> str:
     if action == "order":
         return ORDER.format(**data)
     if action == "campaign":
-        return CAMPAIGN.format(**data) + RULES
+        return CAMPAIGN.format(**{"round": "1/1", **data}) + RULES
     # An event queued by an older version may lack "short".
     return PROMPTS[action].format(**{"short": _short(json.dumps(data, sort_keys=True)), **data}) + RULES
 
