@@ -658,6 +658,8 @@ def followup_events(views: list[dict[str, Any]], now: datetime) -> Iterator[dict
             continue
         history = server._lead_interactions(lead)
         sent = [i["created_at"] for i in history if i["direction"] == "outbound"]
+        if any(map(server.is_form_message, history)) and not any(i["direction"] == "inbound" for i in history):
+            continue  # a contact form is used once, without nudges
         # A customer who wrote first gets follow-ups too, once our answer went unanswered.
         # "Later" is itself an answer, so there only what came after it counts.
         later = _is_later(task)
@@ -874,9 +876,10 @@ def grade(lead: dict[str, Any]) -> tuple[str, int]:
         return "skip", 0  # somebody works on it, or it is over
     if by_bot and source == "email":
         return "skip", 0  # wrote to our mailbox: Lifecycle is already answering
-    if not (lead["phone"] or lead["email"]):
+    came = lead["last_enquiry_at"] or (source in INBOUND and not by_bot)
+    if not (lead["phone"] or lead["email"]) and (came or not lead["website"]):  # a cold one may have a contact form
         return "thin", 0
-    if lead["last_enquiry_at"] or (source in INBOUND and not by_bot):
+    if came:
         return "hot", 0
     if not server._lead_client(lead):
         return "unset", 0
@@ -1044,7 +1047,13 @@ def handle_direct(store: Store, event: dict[str, Any], data: dict[str, Any]) -> 
                 return send_approved(store, view)
             except Refused as exc:
                 why = f"Hệ thống KHÔNG tự gửi email này: {exc}. "
-        if data["kind"] == "send":
+        if data["kind"] == "send" and view["channel"] == "form":
+            text = (
+                f"Đã duyệt. Bước tiếp theo, làm bằng tay: mở {view['recipient']}, điền tên, email và số điện thoại theo "
+                "chữ ký, dán đúng nguyên văn phần NỘI DUNG rồi bấm gửi. Trang ghi không nhận chào hàng thì đừng gửi, hủy "
+                "yêu cầu duyệt. Gửi xong thì đóng ticket, hệ thống tự ghi vào lead. Mỗi công ty chỉ gửi form một lần."
+            )
+        elif data["kind"] == "send":
             text = (
                 f"{why}Đã duyệt. Bước tiếp theo: gửi qua {view['channel']} tới {view['recipient']}, đúng nguyên văn "
                 "phần NỘI DUNG của ticket. Gửi xong thì đóng ticket, hệ thống tự ghi vào lead."
@@ -1054,7 +1063,10 @@ def handle_direct(store: Store, event: dict[str, Any], data: dict[str, Any]) -> 
         note(ticket, text)
         return "notified" + (f", not sent: {why}" if why else "")
     done = server.crm_log_outreach(ticket)
-    nudges = keep_up(server.crm_check_approval(ticket))
+    view = server.crm_check_approval(ticket)
+    if view["channel"] == "form" and (host := server.web_host(view["recipient"])):
+        store.set_meta(f"form:{host}", str(view["lead_id"]))  # the answer comes from an address we do not know
+    nudges = keep_up(view)
     text = "Đã ghi tin này vào lead" + (" (đã ghi từ trước)." if done["duplicate"] else ".")
     if done.get("warnings"):
         note(ticket, f"{text} Cần xem lại: {'; '.join(done['warnings'])}"[:1500])
@@ -1602,6 +1614,7 @@ def take_customer_mail(store: Store, cfg: mail_channel.Config, key: str, mail: m
     lead = lead or (known and known["lead"]) or store.lead_written_to(mail.sender)
     if not lead and (hit := server._find_duplicate_lead(mail.sender, None, None)):
         lead = hit[1]["id"]
+    lead = lead or store.meta(f"form:{mail.sender.rpartition('@')[2].lower()}")  # we wrote through their contact form
     new_lead = not lead
     if new_lead:
         if not mail.verified:

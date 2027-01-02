@@ -9,6 +9,7 @@ import re
 import unicodedata
 from datetime import date, datetime
 from typing import Any
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -422,6 +423,7 @@ _APPROVAL_KINDS = {
 _CHANNELS = {
     "email": "email", "whatsapp": "whatsapp", "sms": "sms", "call": "call",
     "zalo": "sms", "linkedin": "sms",
+    "form": "sms",  # the contact form on the company's own website; a person fills it in
 }
 # Kinds whose approved content a person sends to the customer.
 _MESSAGE_KINDS = ("send", "support_reply")
@@ -539,6 +541,40 @@ _WAY_OUT = re.compile(
     r"|không (muốn )?nhận|từ chối nhận|ngừng (gửi|nhận)|dừng (gửi|nhận)|không (gửi|liên hệ|làm phiền)[^.!?\n]{0,20}(nữa|thêm)",
     re.IGNORECASE,
 )
+
+
+def web_host(url: str | None) -> str:
+    """"https://www.X.com/contact" -> "x.com"; "" when it is not a web address."""
+    url = (url or "").strip()
+    try:
+        parts = urlsplit(url if "://" in url else f"https://{url}")
+        return (parts.hostname or "").lower().removeprefix("www.") if parts.scheme in ("http", "https") else ""
+    except ValueError:
+        return ""
+
+
+def is_form_message(interaction: dict[str, Any]) -> bool:
+    """Whether crm_log_outreach filed this as sent through a contact form."""
+    return interaction["direction"] == "outbound" and bool(re.match(r"form( —|$)", _norm(interaction.get("subject"))))
+
+
+def _check_form(lead: dict[str, Any], recipient: str | None, content: str, name: str, ticket_id: str | None) -> None:
+    """A contact form is for one first message to a company that shows no email
+    address, on its own website. No nudges, and not next to another message."""
+    page, site = web_host(recipient), web_host(lead.get("website"))
+    if not (recipient or "").strip().startswith(("http://", "https://")) or not site or not (
+            page == site or page.endswith(f".{site}")):
+        raise ValueError("Refused: for channel=form, recipient is the address (https://...) of the contact page "
+                         f"on the lead's own website ({site or 'the lead has none'}).")
+    if not _has_way_out(content):
+        raise ValueError("Refused: the message must tell the reader how to stop us, e.g. \"If you'd rather not "
+                         "hear from us, just reply 'stop'.\"")
+    if any(i["direction"] in ("inbound", "outbound") for i in _lead_interactions(lead["id"])):
+        raise ValueError("Refused: a contact form is only for the first message, and this lead already has messages.")
+    for other in crm_list_approvals(lead_id=lead["id"], limit=50)["approvals"]:
+        if (other["kind"] == "send" and other["decision"] in ("pending", "approved", "sent")
+                and other["ticket_id"] != ticket_id and _norm(other["ticket"]) != _norm(name)):
+            raise ValueError(f"Refused: another message to this lead is {other['decision']}: {other['ticket']}")
 
 
 def _has_way_out(text: str | None) -> bool:
@@ -908,7 +944,9 @@ def crm_request_approval(
         characters in all.
     content: exactly what is to be approved; for send, the message word for word.
     send also needs lead_id and channel: email | zalo | linkedin | whatsapp | sms |
-        call. recipient: only what the CRM holds. subject: for an email. Refused when
+        call | form. recipient: only what the CRM holds. form: one first message that a
+        person types into the contact form on the lead's website; recipient is that
+        page's address. subject: for an email. Refused when
         the customer asked for no more messages. A first email also needs a line
         saying how to stop them, and the sender's postal address.
     followup_task_id: the [LIFE] task this message belongs to.
@@ -927,6 +965,8 @@ def crm_request_approval(
         raise ValueError(f"title is empty or too long: the ticket name has {len(name)} of 64 characters")
     if channel is not None and channel not in _CHANNELS:
         raise ValueError("channel must be one of: " + ", ".join(_CHANNELS))
+    if channel == "form" and kind != "send":
+        raise ValueError("channel=form is only for kind=send")
     client = None  # the person who approves sees for whom the message speaks
     if kind == "send":
         if not lead_id or not channel:
@@ -939,6 +979,8 @@ def crm_request_approval(
                 "Refused: a first email must tell the reader how to stop them, e.g. \"If you'd rather not "
                 "hear from me, just reply 'stop'.\" / \"Nếu không muốn nhận email nữa, anh/chị trả lời 'dừng'.\""
             )
+        if channel == "form":
+            _check_form({**lead, "id": lead_id}, recipient, content, name, ticket_id)
         client = _client_profile(_lead_client(lead))["name"]
     if followup_task_id:
         step = crm_get_task(followup_task_id)["task"]

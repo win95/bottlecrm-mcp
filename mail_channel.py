@@ -438,7 +438,11 @@ def check(cfg: Config, to: str, text: str, notice: bool = False) -> None:
 
 
 def _plain(text: str) -> str:
-    return " ".join(re.findall(r"\w+", text.casefold()))
+    """The words alone. An address is the same with and without Vietnamese accents, and
+    "Số 1 Duy Tân, Hà Nội" is "1 Duy Tan, Hanoi" in an English mail."""
+    text = unicodedata.normalize("NFD", text.casefold()).replace("đ", "d")
+    words = re.findall(r"\w+", "".join(c for c in text if not unicodedata.combining(c)))
+    return " ".join(w for w in words if w != "so").replace("ha noi", "hanoi").replace("viet nam", "vietnam")
 
 
 def check_first(cfg: Config, subject: str, text: str) -> None:
@@ -449,7 +453,7 @@ def check_first(cfg: Config, subject: str, text: str) -> None:
     if not _plain(cfg.postal):
         raise Refused("chưa khai báo địa chỉ bưu chính của bên gửi (MAIL_POSTAL_ADDRESS trong gmail.env; "
                       "với khách thuê khác: dòng \"Địa chỉ bưu chính\" trong hồ sơ của họ)")
-    if _plain(cfg.postal) not in _plain(text):
+    if f" {_plain(cfg.postal)} " not in f" {_plain(text)} ":
         raise Refused(f"thư chưa ghi địa chỉ bưu chính của bên gửi: {cfg.postal}")
 
 

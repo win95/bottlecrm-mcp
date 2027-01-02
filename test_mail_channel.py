@@ -156,6 +156,14 @@ class Reading(unittest.TestCase):
         self.assertEqual(mc.unfinished("Chào", "Em là [Tên người gửi]"), "[Tên người gửi]")
         self.assertIsNone(mc.unfinished("[QC] Chào", "Xem [bảng giá](https://a.vn)"))
 
+    def test_the_address_in_an_english_mail(self):
+        cfg = mc.Config("live", BOX, "pw", "", "", frozenset(), 20, "Số 1 Duy Tân, Cầu Giấy, Hanoi, Vietnam")
+        for text in ("1 Duy Tan, Cau Giay, Hanoi, Vietnam", "Số 1 Duy Tân,\nCầu Giấy, Hà Nội, Việt Nam"):
+            mc.check_first(cfg, "Hi", f"Hello.\n{text}\nstop")
+        for text in ("11 Duy Tan, Cau Giay, Hanoi, Vietnam", "1 Duy Tan, Hanoi, Vietnam", "[địa chỉ bưu chính]"):
+            with self.assertRaises(mc.Refused):
+                mc.check_first(cfg, "Hi", f"Hello.\n{text}\nstop")
+
     def test_what_a_first_mail_must_carry(self):
         cfg = mc.Config("live", BOX, "pw", "", "", frozenset(), 20, POSTAL)
         mc.check_first(cfg, "Mời demo", f"Chào chị{FOOTER}")  # line breaks and case do not matter
@@ -683,6 +691,12 @@ class Flow(unittest.TestCase):
         self.view["subject"] = None  # the approved answer joins the customer's thread
         self.approve()
         self.assertEqual((self.sent[1]["Subject"], self.sent[1]["In-Reply-To"]), ("Re: Yêu cầu", "<m2@x>"))
+
+    def test_answer_to_a_contact_form_joins_that_lead(self):
+        self.store.set_meta(f"form:{CUSTOMER.partition('@')[2]}", LEAD)
+        self.take(sender=CUSTOMER, text="Cho hỏi thêm")
+        self.make_lead.assert_not_called()
+        self.assertEqual(self.logged[0][0], LEAD)
 
     def test_opt_out_stops_mail(self):
         self.take(sender=CUSTOMER, text="Đừng gửi email nữa")

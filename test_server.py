@@ -121,6 +121,49 @@ class Clients(unittest.TestCase):
         self.assertIn("Khách thuê: Công ty B\n", text)
         self.assertEqual(server._read_document(text)["content"], "Chào chị.\nTrân trọng")
 
+    def test_contact_form_is_for_one_first_message(self):
+        text = "Hi, we saw X. If you'd rather not hear from us, just reply 'stop'."
+        lead = {"id": "l", "website": "https://www.a.my", "marketing_consent": "", "custom_fields": {}}
+        history, others = [], []
+
+        def ask(recipient="https://a.my/contact", content=text, kind="send"):
+            with mock.patch.object(server, "_get", lambda path, params=None: {"results": self.KB} if "solutions" in path else {"lead_obj": lead}), \
+                    mock.patch.object(server, "_lead_interactions", return_value=history), \
+                    mock.patch.object(server, "crm_list_approvals", return_value={"approvals": others}), \
+                    mock.patch.object(server, "_approval_rule", return_value={"id": "r", "match_team": {"id": "t"}}), \
+                    mock.patch.object(server, "_find_ticket_by_name", return_value=None), \
+                    mock.patch.object(server, "_resolve_assignees", return_value=[]), \
+                    mock.patch.object(server, "_approval_view", return_value={}):
+                return server.crm_request_approval(kind, "Gửi D+0 — A", content, lead_id="l", channel="form", recipient=recipient)
+
+        ask()
+        ask("https://shop.a.my/contact")
+        self.assertIn("Kênh: form\n", self.posted[0][1]["description"])
+        done = len(self.posted)
+        for bad in ("info@a.my", "a.my/contact", "https://b.my/contact", "https://evil-a.my/", "javascript://a.my/", "", None):
+            with self.assertRaisesRegex(ValueError, "contact page", msg=bad):
+                ask(bad)
+        with self.assertRaisesRegex(ValueError, "how to stop"):
+            ask(content="Hi")
+        with self.assertRaisesRegex(ValueError, "only for kind=send"):
+            ask(kind="support_reply")
+        others.append({"kind": "send", "decision": "pending", "ticket_id": "z", "ticket": "[DUYỆT] Gửi D+0 — A"})
+        ask()  # the same request again is answered as a duplicate further on
+        done = len(self.posted)
+        others[0]["ticket"] = "[DUYỆT] Khác"
+        with self.assertRaisesRegex(ValueError, "another message"):
+            ask()
+        others.clear()
+        history.append({"direction": "outbound"})
+        with self.assertRaisesRegex(ValueError, "first message"):
+            ask()
+        self.assertEqual(len(self.posted), done)
+
+    def test_what_went_through_a_form_is_told_apart(self):
+        for subject, way, want in (("Form — Hi", "outbound", True), ("Form", "outbound", True), ("Form — Hi", "inbound", False),
+                                   ("Formal offer", "outbound", False), (None, "outbound", False)):
+            self.assertEqual(server.is_form_message({"subject": subject, "direction": way}), want, subject)
+
     def test_two_profiles_of_one_name_stop_everything(self):
         with mock.patch.object(self, "KB", [self.KB[0], {**self.KB[0], "id": "9"}]), self.assertRaises(ValueError):
             server.crm_get_client()

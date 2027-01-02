@@ -83,6 +83,14 @@ class Bridge(unittest.TestCase):
         self.assertTrue(all(body["is_internal"] for _, body in self.notes))
         self.assertIn("zalo tới +84 000", self.notes[1][1]["comment"])
 
+    def test_contact_form_is_filled_in_by_a_person(self):
+        form = {"channel": "form", "recipient": "https://www.a.my/contact"}
+        for decision in ("approved", "sent"):
+            self.read(view(decision, **form))
+            eb.run_direct(self.store)
+        self.assertIn("mở https://www.a.my/contact, điền", self.notes[0][1]["comment"])
+        self.assertEqual(self.store.meta("form:a.my"), LEAD)  # so that we know who answers
+
     def test_approved_then_closed_before_the_note(self):
         self.read(view("approved"))
         self.read(view("sent"))
@@ -484,6 +492,7 @@ class Bridge(unittest.TestCase):
         sent = reply("s", "outbound", "2026-12-27T03:00:00Z")
         self.assertEqual(due(sent), ["life:D+3:2026-12-30"])
         self.assertEqual(due(), [])  # nothing sent yet
+        self.assertEqual(due({**sent, "subject": "Form — X"}), [])  # a contact form is not followed up
         self.assertEqual(due(sent, reply()), [])  # the customer answered
         asked = reply(at="2026-12-26T03:00:00Z")
         self.assertEqual(due(asked, sent), ["life:D+3:2026-12-30"])  # wrote first, then left our answer unanswered
@@ -581,7 +590,7 @@ class Bridge(unittest.TestCase):
     def test_grades(self):
         for changes, want in (
             ({}, ("fit", 2)), ({"email": "a@b.vn"}, ("fit", 4)), ({"rating": "HOT", "industry": None}, ("fit", 2)),
-            ({"website": None}, ("thin", 0)), ({"phone": None}, ("thin", 0)), ({"rating": "COLD"}, ("thin", 0)),
+            ({"website": None}, ("thin", 0)), ({"phone": None}, ("fit", 2)), ({"phone": None, "website": None}, ("thin", 0)), ({"rating": "COLD"}, ("thin", 0)),
             ({"source": "web form", "created_by": None, "website": None}, ("hot", 0)),
             ({"last_enquiry_at": "2026-12-30T00:00:00Z"}, ("hot", 0)),
             ({"source": "web form", "created_by": None, "phone": None}, ("thin", 0)),
